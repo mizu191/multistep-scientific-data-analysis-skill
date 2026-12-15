@@ -796,10 +796,29 @@ def main(argv=None):
         _safe_json_write(os.path.join(args.out, "result.json"), result)
         return 1
 
+    if df.shape[0] == 0:
+        result = {
+            "case_id": str(case_id), "status": "blocked",
+            "status_reason": "input table has 0 rows (empty data); cannot analyse",
+            "dataset": {"source": source, "provenance": provenance,
+                        "n_rows_raw": 0, "n_cols": int(df.shape[1]),
+                        "column_names": [str(c) for c in df.columns]},
+            "uncertainty": ["Empty input table: no rows to analyse."],
+            "verification": [{"check": "data has >= 1 row", "status": "fail"}],
+        }
+        if isinstance(output_contract, dict):
+            result["output_contract"] = {str(k): None for k in output_contract}
+        _safe_json_write(os.path.join(args.out, "result.json"), result)
+        return 0
+
     prof = profile(df)
     change_records = []
     df_clean, rules, changes, clean_meta = clean(df)
     change_records.extend(changes)
+    if args.group and args.group not in df_clean.columns:
+        change_records.append({"step": "group_column", "action": "explicit --group not found",
+                               "before": args.group, "after": "auto-detected",
+                               "note": f"column '{args.group}' absent; group auto-detection used"})
 
     # columns
     all_numeric = [c for c in df_clean.columns

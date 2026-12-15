@@ -1,12 +1,6 @@
 ---
 name: multistep-scientific-data-analysis
-description: >-
-  Reproducible multi-step scientific data analysis for a given case.json + task.md.
-  Guides the agent through data import, field/type alignment, cleaning (missing,
-  outliers, duplicates with recorded rules), assumption-checked statistics, chart
-  selection, and a verifiable result.json that mirrors every output_contract field.
-  Use whenever a case asks to analyse a table (CSV/SQLite) and return numbers,
-  figures and evidence that can be recomputed.
+description: Reproducible multi-step scientific data analysis for a given case.json + task.md. Guides the agent through data import, field/type alignment, cleaning (missing, outliers, duplicates with recorded rules), assumption-checked statistics, chart selection, and a verifiable result.json that mirrors every output_contract field. Use whenever a case asks to analyse a table (CSV/SQLite) and return numbers, figures and evidence that can be recomputed.
 ---
 
 # Multistep Scientific Data Analysis
