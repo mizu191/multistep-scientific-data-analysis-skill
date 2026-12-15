@@ -428,8 +428,11 @@ def _compare_two(groups, names, alpha):
         t, p = stats.ttest_ind(a, b, equal_var=False)
         method = "welch_t_test"
     else:
-        res = stats.mannwhitneyu(a, b, alternative="two-sided", method="asymptotic")
-        t, p = res.statistic, res.pvalue
+        try:
+            res = stats.mannwhitneyu(a, b, alternative="two-sided", method="asymptotic")
+        except TypeError:
+            res = stats.mannwhitneyu(a, b)  # older scipy
+        t, p = (res.statistic, res.pvalue) if hasattr(res, "statistic") else (res[0], res[1])
         method = "mann_whitney_u"
     return {"method": method, "statistic": _round(t), "p_value": _round(p),
             "significant": bool(p < alpha), "alpha": alpha,
