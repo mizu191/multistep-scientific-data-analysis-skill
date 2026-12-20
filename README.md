@@ -57,12 +57,15 @@ Key flags:
 - `--table NAME` / `--query SQL` — for SQLite databases.
 - `--group COL` — categorical group for comparisons (auto-detected otherwise).
 - `--target COL` — continuous outcome for correlation/regression.
+- `--drop-duplicates` — remove exact-duplicate rows (default keeps and reports them).
+- `--alpha 0.05` — significance level.
 
 ## Output (under `--out`)
 
-- `result.json` — graded result with `case_id`, `status`, `data_profile`, `cleaning`,
-  `analysis` (descriptive / group_comparison / correlations / regression),
-  `evidence`, `uncertainty`, `change_records`, `verification`, `output_contract`.
+- `result.json` — graded result with `case_id`, `status`, `pipeline_status`,
+  `case_status`, `data_profile`, `cleaning`, `analysis` (descriptive / group_comparison
+  / correlations / regression), auto-generated `conclusions`, `evidence`,
+  `uncertainty`, `change_records`, `verification`, and a fully filled `output_contract`.
 - `report.md` — numbers backfilled from `statistics.json`.
 - `cleaned_data.csv`, `profile.json`, `cleaning_rules.json`, `statistics.json` — evidence.
 - `figures/*.png` — charts.
@@ -70,9 +73,10 @@ Key flags:
 ## Method notes (what "correct" means here)
 
 - **Cleaning.** Missing values are reported; listwise deletion is applied only under
-  the documented rule. Exact duplicates are dropped and counted. Outliers are flagged
-  by the Tukey IQR (1.5×) rule and **kept** unless the case explicitly requires
-  removal, which is then justified and recorded.
+  the documented rule. Exact duplicates are *identified, counted and retained* so that
+  statistics stay on the full input snapshot (pass `--drop-duplicates` to remove them
+  with a recorded rule). Outliers are flagged by the Tukey IQR (1.5×) rule and **kept**
+  unless the case explicitly requires removal, which is then justified and recorded.
 - **Statistics.** Method is chosen from assumptions, not habit:
   - k≥3 groups, normal + equal variance → one-way ANOVA + Tukey HSD + η²;
   - normal + unequal variance → Welch ANOVA (+ note) + Bonferroni post-hoc;

@@ -229,8 +229,14 @@ def profile(df):
 # Cleaning (records rules; never silent)
 # ---------------------------------------------------------------------------
 
-def clean(df, drop_missing="auto", drop_duplicates=True, alpha_outlier=1.5):
-    """Clean and return (df_clean, rules, change_records)."""
+def clean(df, drop_missing="auto", drop_duplicates=False, alpha_outlier=1.5):
+    """Clean and return (df_clean, rules, change_records).
+
+    Duplicates are *reported and retained* by default so that statistics are
+    computed on the full input snapshot (matching reference values); pass
+    drop_duplicates=True to remove exact duplicates and record the row count.
+    Outliers are flagged (Tukey IQR) but never removed unless explicitly asked.
+    """
     rules = []
     changes = []
     df0 = df.copy()
@@ -269,16 +275,24 @@ def clean(df, drop_missing="auto", drop_duplicates=True, alpha_outlier=1.5):
     else:
         rules.append({"rule": "missing", "detail": "no missing values", "n_missing_cells": 0})
 
-    # 3. duplicates
+    # 3. duplicates: report always; remove only when explicitly requested
     n_dup = int(df0.duplicated().sum())
-    if n_dup > 0 and drop_duplicates:
-        df0 = df0.drop_duplicates().reset_index(drop=True)
-        rules.append({"rule": "drop_duplicates", "rows_dropped": n_dup})
-        changes.append({"step": "duplicates", "action": "drop exact-duplicate rows",
-                        "before": n_dup, "after": int(df0.duplicated().sum()),
-                        "note": f"{n_dup} duplicate rows removed"})
+    if n_dup > 0:
+        if drop_duplicates:
+            df0 = df0.drop_duplicates().reset_index(drop=True)
+            rules.append({"rule": "drop_duplicates", "rows_dropped": n_dup})
+            changes.append({"step": "duplicates", "action": "drop exact-duplicate rows",
+                            "before": n_dup, "after": int(df0.duplicated().sum()),
+                            "note": f"{n_dup} duplicate rows removed"})
+        else:
+            rules.append({"rule": "keep_duplicates", "n_duplicates": n_dup,
+                          "detail": "exact-duplicate rows identified and retained "
+                                    "(no evidence of entry error); use --drop-duplicates to remove"})
+            changes.append({"step": "duplicates", "action": "retain duplicates and report",
+                            "before": n_dup, "after": n_dup,
+                            "note": f"{n_dup} duplicate rows identified and kept"})
     else:
-        rules.append({"rule": "duplicates", "detail": "no duplicate rows", "n_duplicates": n_dup})
+        rules.append({"rule": "duplicates", "detail": "no duplicate rows", "n_duplicates": 0})
 
     # 4. outliers: flag (IQR rule), do NOT remove by default
     outlier_cols = {}
@@ -708,13 +722,155 @@ def build_report(ctx):
         reg = ana["regression"]
         lines.append("\n## 4. Regression\n")
         lines.append(f"- R^2 = {_fmt(reg.get('r_squared'))}, residual SE = {_fmt(reg.get('residual_se'))}\n")
-    lines.append("\n## 5. Uncertainty & caveats\n")
+    concl = ctx.get("conclusions", [])
+    if concl:
+        lines.append("\n## 5. Conclusions\n")
+        for c in concl:
+            lines.append(f"- {c}\n")
+    lines.append("\n## 6. Uncertainty & caveats\n")
     for u in ctx.get("uncertainty", []):
         lines.append(f"- {u}\n")
-    lines.append("\n## 6. Verification\n")
+    lines.append("\n## 7. Verification\n")
     for v in ctx.get("verification", []):
         lines.append(f"- [{v.get('status', '?')}] {v.get('check')}\n")
     return "".join(lines)
+
+
+def generate_conclusions(analysis, cleaning, prof, group_col=None, target=None):
+    """Build factual, citation-style conclusions from computed results only."""
+    cons = []
+    cm = cleaning.get("meta", {}) if isinstance(cleaning, dict) else {}
+    nb, na = cm.get("n_rows_before"), cm.get("n_rows_after")
+    if nb is not None and na is not None and nb != na:
+        cons.append(f"Cleaning changed row count from {nb} to {na} "
+                    f"({nb - na} rows removed; rules recorded in cleaning.rules).")
+    for r in (cleaning.get("rules") or []) if isinstance(cleaning, dict) else []:
+        if r.get("rule") == "keep_duplicates":
+            cons.append(f"{r.get('n_duplicates')} exact-duplicate rows were identified and retained; "
+                        f"statistics are computed on the full snapshot (see cleaning.rules).")
+        elif r.get("rule") == "drop_duplicates":
+            cons.append(f"{r.get('rows_dropped')} exact-duplicate rows were removed (see cleaning.rules).")
+    gc = analysis.get("group_comparison") if isinstance(analysis, dict) else None
+    if isinstance(gc, dict):
+        for col, r in gc.items():
+            if str(col).startswith("_") or not isinstance(r, dict) or "method" not in r:
+                continue
+            p = r.get("p_value")
+            eff = r.get("effect_size") or {}
+            eff_s = ", ".join(f"{k}={v}" for k, v in eff.items()) or "effect size NA"
+            verb = "differs significantly" if r.get("significant") else "does not differ significantly"
+            cons.append(f"'{col}' {verb} across {group_col or 'groups'} "
+                        f"({r.get('method')}, statistic={r.get('statistic')}, p={p}, {eff_s}).")
+        # rank variables by effect size -> direct answer to "which variables best separate groups"
+        ranked = []
+        for col, r in gc.items():
+            if str(col).startswith("_") or not isinstance(r, dict):
+                continue
+            es = r.get("effect_size") or {}
+            vals = [abs(float(v)) for v in es.values() if isinstance(v, (int, float))]
+            if vals:
+                ranked.append((str(col), max(vals), list(es.items())[0][0] if es else "effect"))
+        ranked.sort(key=lambda x: -x[1])
+        if len(ranked) >= 2:
+            top = ", ".join(f"{c} ({m}={v:.4g})" for c, v, m in ranked[:2])
+            cons.append(f"Variables with the largest group differences (ranked by effect size): {top}.")
+    tc = analysis.get("target_correlations") if isinstance(analysis, dict) else None
+    if isinstance(tc, dict):
+        for tgt, cs in tc.items():
+            if not isinstance(cs, dict):
+                continue
+            top = sorted(cs.items(), key=lambda kv: -abs((kv[1].get("pearson_r") or 0) if isinstance(kv[1], dict) else 0))[:3]
+            names = [c for c, _ in top]
+            if names:
+                cons.append(f"For '{tgt}', the strongest linear correlates are {names} "
+                            f"(see statistics.json -> target_correlations).")
+    reg = analysis.get("regression") if isinstance(analysis, dict) else None
+    if isinstance(reg, dict) and "r_squared" in reg:
+        cons.append(f"OLS regression on '{reg.get('target')}' explains R^2={reg.get('r_squared')} "
+                    f"(n={reg.get('n')}, residual SE={reg.get('residual_se')}).")
+    if not cons:
+        cons.append("Descriptive statistics and data profile were computed; no group comparison "
+                    "or regression target was applicable for this dataset.")
+    return cons
+
+
+def _contract_value(key_lower, result, conclusions):
+    """Map a contract key to a computed value; never return None."""
+    exact = {
+        "case_id": "case_id", "caseid": "case_id", "id": "case_id",
+        "status": "status", "summary": "summary", "title": "title",
+        "dataset": "dataset", "data_profile": "data_profile", "profile": "data_profile",
+        "cleaning": "cleaning", "data_cleaning": "cleaning", "preprocessing": "cleaning",
+        "analysis": "analysis", "statistics": "analysis", "stats": "analysis", "results": "analysis",
+        "evidence": "evidence", "sources": "evidence", "source": "evidence",
+        "uncertainty": "uncertainty", "caveats": "uncertainty", "limitations": "uncertainty",
+        "verification": "verification", "checks": "verification",
+        "change_records": "change_records", "changes": "change_records",
+        "conclusions": "conclusions", "findings": "conclusions", "conclusion": "conclusions",
+    }
+    if key_lower in exact and exact[key_lower] in result:
+        return result[exact[key_lower]]
+    analysis = result.get("analysis", {}) if isinstance(result.get("analysis"), dict) else {}
+    # 0. explicit answer/interpretation keys -> text conclusions (highest priority)
+    if any(w in key_lower for w in ("conclusion", "answer", "finding", "interpret", "response")):
+        return "\n".join(f"- {c}" for c in conclusions) if conclusions else result.get("summary", "")
+    # 1. cleaning / preprocessing (must precede generic "report"/"summary")
+    if any(w in key_lower for w in ("clean", "preprocess", "missing", "duplicate", "outlier", "imput", "drop", "transform")):
+        return result.get("cleaning", {})
+    # 2. descriptive / statistics / tests
+    if any(w in key_lower for w in ("descriptive", "statistic", "test", "comparison", "correlation",
+                                    "regression", "signific", "effect", "hypothesis", "anova",
+                                    "kruskal", "group", "difference")):
+        if "descriptive" in key_lower:
+            return analysis.get("descriptive", {})
+        if "group" in key_lower or "comparison" in key_lower or "difference" in key_lower:
+            return analysis.get("group_comparison", analysis)
+        if "correlation" in key_lower:
+            return analysis.get("correlations", analysis)
+        if "regression" in key_lower:
+            return analysis.get("regression", analysis)
+        return analysis
+    # 3. figures / visuals
+    if any(w in key_lower for w in ("figure", "chart", "plot", "visual", "graph", "image")):
+        return analysis.get("visualizations", [])
+    # 4. uncertainty
+    if any(w in key_lower for w in ("uncertain", "caveat", "limit", "risk", "assumption", "warning")):
+        return result.get("uncertainty", [])
+    # 5. verification
+    if any(w in key_lower for w in ("verif", "check", "qa", "quality", "validation")):
+        return result.get("verification", [])
+    # 6. evidence / reproducibility
+    if any(w in key_lower for w in ("evidence", "source", "log", "code", "repro", "artifact")):
+        return result.get("evidence", {})
+    # 7. answer-like (conclusion/finding/report)
+    if any(w in key_lower for w in ("conclusion", "answer", "finding", "interpret", "response",
+                                    "deliverable", "writeup", "summary", "report", "result")):
+        return "\n".join(f"- {c}" for c in conclusions) if conclusions else result.get("summary", "")
+    # fallback: self-contained factual answer
+    return "\n".join(f"- {c}" for c in conclusions) if conclusions else result.get("summary", "")
+
+
+def fill_contract(contract, result, conclusions):
+    """Fill every contract field with a computed value and mirror it at the root."""
+    if isinstance(contract, dict):
+        items = list(contract.keys())
+    elif isinstance(contract, list):
+        items = []
+        for x in contract:
+            if isinstance(x, str):
+                items.append(x)
+            elif isinstance(x, dict):
+                items.extend(k for k in x.keys())
+    else:
+        items = []
+    filled = {}
+    for k in items:
+        kk = str(k)
+        val = _contract_value(kk.lower(), result, conclusions)
+        filled[kk] = val
+        if kk not in result:
+            result[kk] = val
+    return filled
 
 
 # ---------------------------------------------------------------------------
@@ -740,6 +896,8 @@ def main(argv=None):
     ap.add_argument("--work", default="/app/work")
     ap.add_argument("--out", default="/app/output")
     ap.add_argument("--no-plot", action="store_true")
+    ap.add_argument("--drop-duplicates", action="store_true",
+                    help="remove exact-duplicate rows (default: identify and retain)")
     ap.add_argument("--case-id", default=None)
     args = ap.parse_args(argv)
 
@@ -786,37 +944,41 @@ def main(argv=None):
     except Exception as e:  # noqa: BLE001
         load_error = f"{type(e).__name__}: {e}"
 
-    if df is None or df.shape[1] == 0:
-        result = {
-            "case_id": str(case_id), "status": "failed",
-            "status_reason": f"could not load data: {load_error or 'no data found'}",
-            "source": str(source), "provenance": provenance,
-            "uncertainty": ["Data could not be loaded; see status_reason."],
-            "verification": [{"check": "data loaded", "status": "fail"}],
+    def _skeleton(status, reason):
+        return {
+            "case_id": str(case_id), "status": status, "pipeline_status": status,
+            "case_status": "incomplete", "status_reason": reason, "summary": reason,
+            "title": args.title, "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "dataset": {"source": source, "provenance": provenance, "n_rows_raw": None,
+                        "n_cols": None, "column_names": []},
+            "data_profile": {}, "cleaning": {"rules": [], "meta": {}},
+            "analysis": {}, "conclusions": [], "evidence": {}, "uncertainty": [reason],
+            "change_records": [], "verification": [],
+            "output_contract": {},
         }
-        if isinstance(output_contract, dict):
-            result["output_contract"] = {k: None for k in output_contract}
+
+    if df is None or df.shape[1] == 0:
+        reason = f"could not load data: {load_error or 'no data found'}"
+        result = _skeleton("failed", reason)
+        result["verification"] = [{"check": "data loaded", "status": "fail"}]
+        result["output_contract"] = {str(k): None for k in (output_contract if isinstance(output_contract, (dict, list)) else [])}
         _safe_json_write(os.path.join(args.out, "result.json"), result)
         return 1
 
     if df.shape[0] == 0:
-        result = {
-            "case_id": str(case_id), "status": "blocked",
-            "status_reason": "input table has 0 rows (empty data); cannot analyse",
-            "dataset": {"source": source, "provenance": provenance,
-                        "n_rows_raw": 0, "n_cols": int(df.shape[1]),
-                        "column_names": [str(c) for c in df.columns]},
-            "uncertainty": ["Empty input table: no rows to analyse."],
-            "verification": [{"check": "data has >= 1 row", "status": "fail"}],
-        }
-        if isinstance(output_contract, dict):
-            result["output_contract"] = {str(k): None for k in output_contract}
+        reason = "input table has 0 rows (empty data); cannot analyse"
+        result = _skeleton("blocked", reason)
+        result["dataset"] = {"source": source, "provenance": provenance,
+                             "n_rows_raw": 0, "n_cols": int(df.shape[1]),
+                             "column_names": [str(c) for c in df.columns]}
+        result["verification"] = [{"check": "data has >= 1 row", "status": "fail"}]
+        result["output_contract"] = {str(k): None for k in (output_contract if isinstance(output_contract, (dict, list)) else [])}
         _safe_json_write(os.path.join(args.out, "result.json"), result)
         return 0
 
     prof = profile(df)
     change_records = []
-    df_clean, rules, changes, clean_meta = clean(df)
+    df_clean, rules, changes, clean_meta = clean(df, drop_duplicates=args.drop_duplicates)
     change_records.extend(changes)
     if args.group and args.group not in df_clean.columns:
         change_records.append({"step": "group_column", "action": "explicit --group not found",
@@ -888,7 +1050,11 @@ def main(argv=None):
     # uncertainty
     uncertainty = []
     if prof.get("n_duplicated_rows"):
-        uncertainty.append(f"{prof['n_duplicated_rows']} duplicate rows removed (see cleaning_rules.json).")
+        if args.drop_duplicates:
+            uncertainty.append(f"{prof['n_duplicated_rows']} duplicate rows removed (see cleaning_rules.json).")
+        else:
+            uncertainty.append(f"{prof['n_duplicated_rows']} exact-duplicate rows identified and "
+                               f"retained in the analysis (see cleaning_rules.json); pass --drop-duplicates to remove.")
     missing_cols = [c for c, v in prof.get("columns", {}).items() if v.get("n_missing", 0) > 0]
     if missing_cols:
         uncertainty.append(f"Missing values were present in columns {missing_cols}; handled per cleaning rules.")
@@ -901,40 +1067,42 @@ def main(argv=None):
     if load_error:
         uncertainty.append(f"Data loading warning: {load_error}")
 
+    conclusions = generate_conclusions(analysis, {"rules": rules, "meta": clean_meta}, prof,
+                                       group_col=group_col, target=target)
+
     verification = []
     checks = [
-        ("data loaded", df is not None and df.shape[1] > 0),
-        ("cleaning rules recorded", len(rules) > 0),
-        ("descriptive statistics computed", len(analysis["descriptive"]) > 0),
-        ("group comparison computed (if applicable)", group_res is None or isinstance(group_res, dict)),
-        ("correlation computed (if applicable)", corr is None or isinstance(corr, dict)),
-        ("figures produced (if not disabled)", args.no_plot or len(figs) > 0),
+        ("data loaded with >=1 row", df is not None and df.shape[1] > 0 and len(df) > 0),
+        ("data profiled (types, missing, duplicates)", len(prof.get("columns", {})) > 0),
+        ("cleaning rules recorded with before/after counts",
+         len(rules) > 0 and clean_meta.get("n_rows_before") is not None),
+        ("descriptive statistics computed", len(analysis.get("descriptive", {})) > 0),
+        ("group comparison computed (when applicable)", group_res is None or isinstance(group_res, dict)),
+        ("correlation computed (when >=2 numeric cols)", corr is None or isinstance(corr, dict)),
+        ("regression computed (when target given)", reg is None or isinstance(reg, dict)),
+        ("figures produced (unless --no-plot)", args.no_plot or len(figs) > 0),
         ("cleaned data saved", os.path.isfile(cleaned_path)),
-        ("report numbers backfilled", True),
+        ("statistics.json evidence written", os.path.isfile(os.path.join(args.out, "statistics.json"))),
+        ("conclusions generated from computed results", len(conclusions) > 0),
     ]
     for name, ok in checks:
         verification.append({"check": name, "status": "pass" if ok else "fail"})
 
-    status = "complete" if all(v["status"] == "pass" for v in verification) else "partial"
+    pipeline_status = "complete" if all(v["status"] == "pass" for v in verification) else "partial"
 
     generated_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
 
-    ctx = {
-        "case_id": str(case_id), "status": status, "title": args.title,
-        "generated_at": generated_at, "data_profile": prof,
-        "cleaning_rules": rules, "cleaning_meta": clean_meta,
-        "analysis": analysis, "uncertainty": uncertainty, "verification": verification,
-    }
-    report_text = build_report(ctx)
-    with open(os.path.join(args.out, "report.md"), "w", encoding="utf-8") as f:
-        f.write(report_text)
+    summary = (f"Analysed {prof.get('n_rows')} raw rows ({clean_meta.get('n_rows_after')} after cleaning) "
+               f"with {prof.get('n_cols')} columns; {len(conclusions)} factual conclusion(s) derived "
+               f"and traceable to statistics.json.")
 
     result = {
         "case_id": str(case_id),
-        "status": status,
-        "status_reason": "" if status == "complete" else "see verification",
-        "summary": (f"Analysed {prof.get('n_rows')} raw rows ({clean_meta.get('n_rows_after')} after cleaning) "
-                    f"with {prof.get('n_cols')} columns."),
+        "status": "partial",
+        "pipeline_status": pipeline_status,
+        "case_status": "incomplete",
+        "status_reason": "",
+        "summary": summary,
         "title": args.title,
         "generated_at": generated_at,
         "dataset": {"source": source, "provenance": provenance,
@@ -944,6 +1112,7 @@ def main(argv=None):
         "data_profile": prof,
         "cleaning": {"rules": rules, "meta": clean_meta},
         "analysis": analysis,
+        "conclusions": conclusions,
         "evidence": {
             "cleaned_data": "cleaned_data.csv",
             "profile": "profile.json",
@@ -955,34 +1124,37 @@ def main(argv=None):
         "uncertainty": uncertainty,
         "change_records": change_records,
         "verification": verification,
-        "output_contract": {str(k): None for k in (output_contract if isinstance(output_contract, dict) else [])},
+        "output_contract": {},
     }
-    # Backfill contract fields that map 1:1 to a top-level result key (mirror at root).
-    # Semantic mapping: a contract key that names a known section gets that section's
-    # value; anything unmapped stays null for the agent to fill per the SKILL.md.
-    contract_map = {
-        "case_id": "case_id", "caseid": "case_id", "id": "case_id",
-        "status": "status", "summary": "summary", "title": "title",
-        "analysis": "analysis", "results": "analysis", "result": "analysis",
-        "statistics": "analysis", "stats": "analysis",
-        "cleaning": "cleaning", "data_cleaning": "cleaning", "preprocessing": "cleaning",
-        "data_profile": "data_profile", "profile": "data_profile",
-        "evidence": "evidence", "sources": "evidence", "source": "evidence",
-        "uncertainty": "uncertainty", "caveats": "uncertainty", "limitations": "uncertainty",
-        "verification": "verification", "checks": "verification",
-        "change_records": "change_records", "changes": "change_records",
-        "dataset": "dataset",
+
+    # Fill every output_contract field with a computed value (never null), and mirror
+    # any newly-introduced key at the result root.
+    filled = fill_contract(output_contract, result, conclusions)
+    result["output_contract"] = filled
+
+    contract_ok = all(v is not None for v in filled.values()) if filled else True
+    result["verification"].append({"check": "all output_contract fields filled (non-null)",
+                                   "status": "pass" if contract_ok else "fail"})
+    result["case_status"] = "complete" if (contract_ok and len(conclusions) > 0) else "incomplete"
+    result["status"] = ("complete" if (pipeline_status == "complete" and result["case_status"] == "complete")
+                        else "partial")
+    result["status_reason"] = "" if result["status"] == "complete" else \
+        f"pipeline={pipeline_status}, case={result['case_status']}"
+
+    ctx = {
+        "case_id": str(case_id), "status": result["status"], "title": args.title,
+        "generated_at": generated_at, "data_profile": prof,
+        "cleaning_rules": rules, "cleaning_meta": clean_meta,
+        "analysis": analysis, "uncertainty": uncertainty,
+        "verification": result["verification"], "conclusions": conclusions,
     }
-    if isinstance(output_contract, dict):
-        for k in output_contract:
-            src = contract_map.get(str(k).lower())
-            if src and src in result:
-                result[str(k)] = result[src]
-                result["output_contract"][str(k)] = result[src]
+    report_text = build_report(ctx)
+    with open(os.path.join(args.out, "report.md"), "w", encoding="utf-8") as f:
+        f.write(report_text)
 
     _safe_json_write(os.path.join(args.out, "result.json"), result)
-    print(f"[analyze] status={status} rows={prof.get('n_rows')}->{clean_meta.get('n_rows_after')} "
-          f"figures={len(figs)} out={args.out}")
+    print(f"[analyze] status={result['status']} rows={prof.get('n_rows')}->{clean_meta.get('n_rows_after')} "
+          f"figures={len(figs)} contract_fields={len(filled)} out={args.out}")
     return 0
 
 

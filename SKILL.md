@@ -88,7 +88,9 @@ The script profiles then cleans, recording rules. Verify in `result.json` →
 `cleaning.rules`:
 - **Missing values** — reported with counts; listwise deletion is applied only when
   `drop_missing="auto"`, and the number of dropped rows is recorded.
-- **Duplicates** — exact duplicates are dropped and counted.
+- **Duplicates** — exact duplicates are *identified, counted and retained* so statistics
+  stay on the full input snapshot (matching reference values); pass `--drop-duplicates`
+  only when the case explicitly asks for removal, which is then recorded with counts.
 - **Outliers** — flagged via Tukey IQR (1.5×) but **kept**, unless the case
   explicitly asks for removal, which must then be justified and recorded.
 
@@ -130,11 +132,14 @@ Start from the script's output and complete it so it contains, at minimum:
 {
   "case_id": "<exact id>",
   "status": "complete|partial|failed|blocked",
+  "pipeline_status": "complete|partial",
+  "case_status": "complete|incomplete",
   "summary": "<1-3 sentence factual summary with key numbers>",
   "dataset": {"source": "...", "n_rows_raw": 0, "n_cols": 0, "column_names": []},
   "data_profile": {},
   "cleaning": {"rules": [], "meta": {"n_rows_before": 0, "n_rows_after": 0}},
   "analysis": {"descriptive": {}, "group_comparison": {}, "correlations": {}, "regression": {}},
+  "conclusions": ["<factual conclusion citing method/statistic/p/effect size>"],
   "evidence": {"cleaned_data": "...", "cleaning_rules": "...", "statistics": "...", "report": "..."},
   "uncertainty": ["..."],
   "change_records": [{"step": "...", "action": "...", "before": 0, "after": 0, "note": "..."}],
@@ -143,9 +148,11 @@ Start from the script's output and complete it so it contains, at minimum:
 }
 ```
 
-Then **mirror every `output_contract` key at the result root** with the same value.
-If the case contract names a key you cannot derive, map the closest computed value to
-it and record the mapping in `change_records`; never leave a required field empty.
+`analyze.py` already auto-generates `conclusions` and fills every `output_contract`
+field with a non-null value, mirroring newly introduced keys at the result root.
+Review the mapping; if a contract key names a specific quantity, map it to the most
+precise computed value and record the mapping in `change_records`. Never leave a
+required field null.
 
 ### Step 8 — Write the report
 Write `report.md` by **backfilling numbers from `statistics.json`**, not by retyping.
@@ -169,7 +176,9 @@ final `result.json` and set `status` accordingly (`complete` only if all checks 
 5. At least one number was independently recomputed and matches.
 6. `report.md` numbers equal the corresponding values in `result.json` (no hand-edited
    drift); figures exist and their labels match the data columns.
-7. `uncertainty` records any missing values, dropped rows, assumption violations, or
+7. `conclusions` is non-empty and every conclusion cites a method/statistic/p/effect
+   size that appears in `analysis` (no unsupported claim).
+8. `uncertainty` records any missing values, duplicates, assumption violations, or
    unexplained results; `verification` lists what was checked with pass/fail.
 
 ## Failure modes

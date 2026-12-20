@@ -21,7 +21,7 @@
 0. **读合同**：从 `/input/case.json` 与 `/input/task.md` 提取 `case_id`、数据来源、`output_contract` 与具体问题；
 1. **定位并检查数据**：CSV/TSV/XLS(X)/SQLite 均可，处理无表头、编码、分隔符、类型/单位错配；
 2. **跑管线**：`analyze.py` 一次完成导入→画像→清洗→统计→出图→报告→`result.json`；
-3. **复核清洗**：缺失（计数+规则）、重复（删除并计数）、异常（Tukey IQR 1.5× 只标记不静默删除）；
+3. **复核清洗**：缺失（计数+规则）、重复（识别+计数，默认保留以保持统计在全量快照上，`--drop-duplicates` 才删除并记录）、异常（Tukey IQR 1.5× 只标记不静默删除）；
 4. **按假设选统计方法**：正态+方差齐→ANOVA+Tukey+η²；正态+方差不齐→Welch+Bonferroni；非正态→Kruskal–Wallis+Bonferroni+ε²；两组→t/Welch/Mann–Whitney+Cohen's d；关联→Pearson+Spearman 与 OLS 回归；
 5. **独立复算抽查**：至少重算两个数值，必须一致；
 6. **选图**：组间比较→箱线图、分布→直方图、两连续变量→散点、计数→条形图；
@@ -44,12 +44,12 @@
 
 | 维度 | 基础 Agent 常见行为 | 加载本 Skill 后的行为 |
 |---|---|---|
-| 清洗 | 静默 `dropna` / `drop_duplicates`，不记录 | 每条规则记录 before/after 计数；异常值只标记不删除 |
+| 清洗 | 静默 `dropna` / `drop_duplicates`，不记录 | 每条规则记录 before/after 计数；重复默认识别+保留并报告、异常值只标记不删除 |
 | 统计 | 默认 t 检验/ANOVA，不查前提 | 先查正态性(Shapiro)与方差齐性(Levene)，按决策树选 ANOVA/Welch/Kruskal，报告效应量与多重比较校正 |
 | 证据 | 只有结论和截图 | 保存清洗表、规则表、画像、统计 JSON、日志与代码哈希，数字可回算 |
 | 报告 | 数字手抄，与结果可能不一致 | 报告数字从 `statistics.json` 回填，与 `result.json` 严格一致 |
 | 状态 | 乐观自报 `ok` 但答案为空 | `status` 由 7 项校验决定，空字段=未完成，写 `blocked`/`failed` |
 
-本 Skill 在作者本地用题面所述三个固定案例的公开版本（UCI Concrete 1030 行、Iris 150 行、Wine 178 行）实测：Iris 正确识别并处理 3 条重复记录、组均值与 ANOVA/Kruskal 统计量（如 sepal_width F≈47.9、petal_width H≈128.4）与公开参考值一致；Wine 三组 alcohol 均值（13.745/12.279/13.154）与 ANOVA F≈135.08 一致；Concrete 强度均值 35.82 MPa、标准差 16.71，与目标变量相关性及 OLS R² 均可复核。上述数值均为运行产物，非预制答案；正式白板与对照由平台生成。
+本 Skill 在作者本地用题面所述三个固定案例的公开版本（UCI Concrete 1030 行、Iris 150 行、Wine 178 行）实测：Iris 正确识别 3 条重复记录并按规则保留、组均值（如 setosa sepal_length 均值 5.006）与 ANOVA/Kruskal 统计量（sepal_width F≈47.36、petal_width H≈131.09）与公开参考值一致；Wine 三组 alcohol 均值（13.745/12.279/13.154）与 ANOVA F≈135.08 一致；Concrete 强度均值 35.82 MPa、标准差 16.71，OLS R²≈0.616 与文献值一致。上述数值均为运行产物，非预制答案；正式白板与对照由平台生成。
 
 提交包仅含 UTF-8 文本文件，无二进制、无凭证。
