@@ -1,10 +1,11 @@
 # Minimal call example
 
-> All values below are **illustrative examples**, not official case outputs.
+> This is an **illustrative synthetic example**, not an official case, whiteboard or
+> prepared case answer. The numerical excerpt below comes from the six displayed rows.
 
 ## 1. Input
 
-`/input/case.json` (excerpt):
+`/input/case.json`:
 
 ```json
 {
@@ -20,11 +21,11 @@
 `/input/task.md`:
 
 ```text
-Compare the three groups on the numeric variables, handle any missing or
-duplicate records, and produce one figure plus a short factual summary.
+Compare the three groups on the numeric variables, handle any missing or duplicate
+records, and produce one figure plus a short factual summary.
 ```
 
-`/input/demo.csv` (excerpt, with a header):
+`/input/demo.csv`:
 
 ```csv
 group,x,y
@@ -43,35 +44,51 @@ python /skills/weekly-skill/analyze.py \
   --case /input/case.json --task /input/task.md \
   --data /input/demo.csv --group group \
   --work /app/work --out /app/output
+
+python /skills/weekly-skill/verify_output.py \
+  --out /app/output --case /input/case.json
 ```
 
-## 3. Illustrative output (excerpt, marked as example)
+## 3. Illustrative output excerpt
 
-`/app/output/result.json`:
+`/app/output/result.json` (other evidence fields omitted only for brevity):
 
 ```json
 {
   "case_id": "demo-groups",
   "status": "complete",
-  "summary": "Analysed 6 raw rows (6 after cleaning) with 3 columns; x differs across groups (F=... , p<0.001).",
+  "pipeline_status": "complete",
+  "case_status": "complete",
+  "analysis_plan": {"group_column": "group", "target_column": null, "alpha": 0.05},
   "cleaning": {
-    "rules": [{"rule": "missing", "detail": "no missing values", "n_missing_cells": 0},
-              {"rule": "duplicates", "detail": "no duplicate rows", "n_duplicates": 0}],
-    "meta": {"n_rows_before": 6, "n_rows_after": 6}
+    "rules": [
+      {"rule": "keep_missing", "missing_cells": 0, "rows_with_missing": 0},
+      {"rule": "duplicates", "n_duplicates": 0, "detail": "No exact duplicate rows."}
+    ],
+    "meta": {"n_rows_before": 6, "n_rows_after": 6, "missing_policy": "keep"}
   },
   "analysis": {
     "group_comparison": {
-      "x": {"method": "one_way_anova", "statistic_name": "F", "statistic": 123.4,
-            "p_value": 0.0001, "significant": true, "effect_size": {"eta_squared": 0.98},
-            "posthoc": []}
+      "x": {
+        "status": "ok",
+        "method": "kruskal_wallis",
+        "statistic_name": "H",
+        "statistic": 4.571428571428569,
+        "p_value": 0.10170139230422694,
+        "significant": false,
+        "effect_size": {"epsilon_squared": 0.8571428571428568},
+        "posthoc_method": "pairwise_mann_whitney_Holm"
+      }
     }
   },
   "output_contract": {
-    "group_test": "variable x differs across groups (one-way ANOVA, F=123.4, p<0.001, eta^2=0.98)",
-    "cleaning_report": "no missing values; no duplicate rows"
+    "group_test": {"x": "the complete computed group-comparison object shown above"},
+    "cleaning_report": {"rules": "the complete cleaning-rule list shown above"}
   }
 }
 ```
 
-`/app/output/report.md` repeats the same numbers (backfilled, not retyped), and
-`/app/output/figures/group_boxplot.png` shows the group comparison.
+The real `output_contract` values contain the full objects, not the abbreviated strings
+used above to keep this example readable. `/app/output/validation.json` records the
+independent recomputation checks; a failed check changes the result to `partial`.
+Figures and reports are generated from the same six cleaned rows.

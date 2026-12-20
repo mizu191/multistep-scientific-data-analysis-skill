@@ -32,22 +32,29 @@ were ignored. This skill makes every step explicit and recomputable.
 
 - `/input/case.json` — case id, data location, and the `output_contract` schema.
 - `/input/task.md` — the specific question(s) to answer.
-- Data file — CSV/TSV/XLS(X) or SQLite database, usually under `/input/` or named in
-  `case.json` (`data_path`, `dataset`, `file`, `csv`, `database`, …). If `case.json`
-  embeds the data as `records`/`rows`/`data`/`csv`, use that directly.
+- Data file — CSV/TSV or SQLite database, usually under `/input/` or named in
+  `case.json` (`data_path`, `dataset`, `file`, `csv`, `database`, …). XLS(X) requires
+  an installed pandas Excel engine; otherwise explicitly select an official CSV/SQLite
+  snapshot if supplied and record the source change. Embedded `records`/`rows`/`data`/`csv`
+  are used directly.
 - This skill's helper script is at `/skills/weekly-skill/analyze.py`.
 
 ## Outputs (all under `/app/output/`)
 
 - `result.json` — the graded, structured result (schema below).
 - `report.md` — human-readable report whose numbers are backfilled from the results.
-- `cleaned_data.csv`, `profile.json`, `cleaning_rules.json`, `statistics.json` — evidence.
+- `cleaned_data.csv`, `raw_snapshot.csv`, `profile.json`, `cleaning_rules.json`,
+  `statistics.json`, `provenance.json` — evidence and versioned inputs.
+- `validation.json` — independent artifact-based recomputation by `verify_output.py`.
+- `analyze.py`, `verify_output.py` — exact executable copies used for the case.
 - `figures/*.png` — charts (runtime artifacts, produced by the script).
 
 ## Workflow
 
-Follow these steps in order. The helper script `analyze.py` implements steps 3–9
-deterministically; run it first, then review and complete the interpretation fields.
+Follow these steps in order. `analyze.py` implements the core import, cleaning,
+statistics, visualisation and report stages; `verify_output.py` independently reopens
+and checks the saved artifacts. Run the pipeline first, then complete interpretation
+and contract mapping before the final verification.
 
 ### Step 0 — Read the contract
 Read `/input/case.json` and `/input/task.md` completely. Record:
@@ -86,13 +93,14 @@ python /skills/weekly-skill/analyze.py \
 ### Step 3 — Review the cleaning
 The script profiles then cleans, recording rules. Verify in `result.json` →
 `cleaning.rules`:
-- **Missing values** — reported with counts; listwise deletion is applied only when
-  `drop_missing="auto"`, and the number of dropped rows is recorded.
+- **Missing values** — retained by default; each outcome/group, correlation pair and
+  regression model uses its own recorded complete cases. Use `--missing listwise` only
+  when the case explicitly requires whole-table deletion; row counts are recorded.
 - **Duplicates** — exact duplicates are *identified, counted and retained* so statistics
-  stay on the full input snapshot (matching reference values); pass `--drop-duplicates`
-  only when the case explicitly asks for removal, which is then recorded with counts.
-- **Outliers** — flagged via Tukey IQR (1.5×) but **kept**, unless the case
-  explicitly asks for removal, which must then be justified and recorded.
+  stay on the full input snapshot; pass `--drop-duplicates` only when the case explicitly
+  asks for removal, which is then recorded with counts.
+- **Outliers** — flagged with source row indices via Tukey IQR (1.5×) and retained.
+  Zero-IQR variables are still checked. The pipeline never silently removes outliers.
 
 If the case specifies a different handling rule, re-run with the right flags or note
 the divergence explicitly in `uncertainty`.
@@ -102,27 +110,41 @@ For each numeric column, follow this tree; the script does it automatically and
 records the method name:
 
 - **One continuous outcome across k groups** (k≥3):
-  - normality (Shapiro–Wilk per group) + equal variance (Levene) hold → one-way ANOVA
-    + Tukey HSD post-hoc + η² effect size.
-  - normal but unequal variance → Welch ANOVA, report the violation, Bonferroni post-hoc.
-  - non-normal → Kruskal–Wallis + Bonferroni-corrected pairwise tests + ε².
-- **Two groups** → Student's t (equal var), Welch's t (unequal var), or Mann–Whitney U
-  (non-normal) + Cohen's d.
-- **Association/regression** (a target column exists) → Pearson r (normal) and
-  Spearman ρ (always), ordinary least squares with R² and residual normality check.
-- Always report: n, test statistic, p-value, effect size, and the alpha used. Apply
-  multiple-comparison correction for all post-hoc tests.
+  - normality (Shapiro–Wilk per group) + equal variance (median-centred Levene) hold →
+    one-way ANOVA + Tukey HSD + η².
+  - normal but unequal variance → an actual Welch ANOVA (with Welch df) + Games–Howell
+    when supported, otherwise pairwise Welch t with Holm correction.
+  - non-normal or normality not assessable → Kruskal–Wallis + pairwise Mann–Whitney U
+    with Holm correction + ε².
+- **Two groups** → Student's t (equal variance), Welch's t (unequal variance), or
+  Mann–Whitney U (non-normal) + Cohen's d or rank-biserial effect, respectively.
+- **Association/regression** → pairwise-complete Pearson r and Spearman ρ with n per
+  pair; OLS reports coefficients, 95% CIs, R², adjusted R², residual diagnostics,
+  matrix rank and condition number. Constant/collinear inputs are handled explicitly.
+- Omnibus p-values receive BH correction across variables; pairwise p-values are
+  adjusted within each variable. Raw and adjusted p-values are both retained at full
+  floating-point precision. Undefined tests are `not_applicable`, never `p=0` or a
+  negative finding. Report method, n, statistic, p, effect size and alpha.
 
 ### Step 5 — Verify the numbers
-Spot-check at least two computed values against a direct recomputation (e.g. mean of
-a column, one ANOVA F). They must match. If a number looks wrong, the cause is a
-mis-typed column or a wrong flag in Step 2 — fix it, do not proceed.
+Run the independent verifier; it reopens the saved CSV/JSON files and recomputes means,
+standard deviations, group labels and statistics, correlations and OLS R². It also
+checks strict JSON, contract/root equality, evidence paths and actual image files:
+
+```bash
+python /skills/weekly-skill/verify_output.py --out /app/output --case /input/case.json
+```
+
+Any failed check must be fixed or explicitly carried as `partial`; do not proceed on a
+self-declared success. A pre-existing root/contract mismatch leaves `result.json`
+untouched and fails on every run, preventing verification from hiding tampering.
+Run the verifier again after every legitimate manual result edit.
 
 ### Step 6 — Visualise
 - Continuous across groups → **boxplot** (with raw points where practical).
 - Distribution → **histogram**.
 - Two continuous variables / target vs predictor → **scatter** (+ regression line).
-- Proportions/counts → **bar chart** with error bars.
+- Proportions/counts → **bar chart** of observed counts (do not invent error bars).
 The script writes these to `figures/`. Verify axis labels and units match the data.
 
 ### Step 7 — Assemble `result.json`
@@ -148,11 +170,12 @@ Start from the script's output and complete it so it contains, at minimum:
 }
 ```
 
-`analyze.py` already auto-generates `conclusions` and fills every `output_contract`
-field with a non-null value, mirroring newly introduced keys at the result root.
-Review the mapping; if a contract key names a specific quantity, map it to the most
-precise computed value and record the mapping in `change_records`. Never leave a
-required field null.
+`analyze.py` auto-generates conclusions and maps contract fields by both field name and
+specification text. Every original key is retained and mirrored at the root. An
+`unmapped` value is an explicit blocker, not a fabricated answer: inspect the case task,
+replace it with the requested computed quantity, record the mapping in `change_records`,
+and rerun `verify_output.py`. Reserved `status`/`case_status` fields are synchronised only
+after final validation.
 
 ### Step 8 — Write the report
 Write `report.md` by **backfilling numbers from `statistics.json`**, not by retyping.
@@ -173,7 +196,8 @@ final `result.json` and set `status` accordingly (`complete` only if all checks 
    `dataset.n_rows_raw` and `cleaning.meta`.
 4. Each group comparison lists method, statistic, p-value, effect size and the
    assumption checks (normality + variance) that justified the method.
-5. At least one number was independently recomputed and matches.
+5. `verify_output.py` passes from the saved artifacts, including independent numerical
+   recomputation and strict JSON parsing.
 6. `report.md` numbers equal the corresponding values in `result.json` (no hand-edited
    drift); figures exist and their labels match the data columns.
 7. `conclusions` is non-empty and every conclusion cites a method/statistic/p/effect
@@ -188,7 +212,9 @@ final `result.json` and set `status` accordingly (`complete` only if all checks 
 | `case.json` has no obvious data path | Print the keys of `case.json`; look for `data_path`/`dataset`/`file`/`csv`/`database`/embedded `records`; list `/input/` and pick the data file. |
 | CSV loads with one column or wrong columns | Use `--no-header --names ...`; or check the delimiter with `--data` (script sniffs `,` `\t` `;` `|`). |
 | Column count/shape is wrong after load | Re-read the header row: the first row may be data, not a header. Pass `--names` explicitly. |
-| SQLite read fails | List tables; pass `--table <name>` or `--query "SELECT ..."`. |
+| SQLite read fails | List tables; pass `--table <name>` or `--query "SELECT ..."`. Multiple tables without an unambiguous task mention stop as `failed`; never silently use the alphabetically first table. |
+| Explicit group/target column missing | Confirm the data dictionary and exact field mapping. The script returns `blocked`; do not substitute another column silently. |
+| Excel engine unavailable | Use an official CSV/SQLite snapshot explicitly and record the source change, or install a permitted Excel engine. Never substitute a similarly named file silently. |
 | Statistical test errors (e.g. constant group) | Report it as `not_applicable` with the reason; do not fabricate a p-value. |
 | No numeric columns found | Check types: a column may be numeric-as-string; coerce with `pd.to_numeric(errors="coerce")` and record the change. |
 | Figures fail | Continue without the figure but set `status=partial` and record the failure in `uncertainty`; a missing figure is better than a wrong one. |
@@ -219,6 +245,7 @@ Command:
 ```bash
 python /skills/weekly-skill/analyze.py --case /input/case.json --task /input/task.md \
   --data /input/iris.csv --group species --out /app/output
+python /skills/weekly-skill/verify_output.py --out /app/output --case /input/case.json
 ```
 
 The produced `result.json` has `case_id: "demo-iris"`, a `group_comparison` per
