@@ -1,115 +1,127 @@
-# Multistep Scientific Data Analysis — Skill
+# Multistep Scientific Data Analysis — Skill v4
 
-A reusable Skill that turns a raw scientific table into a **recomputable** analysis:
-import → field/type alignment → rule-recorded cleaning → assumption-driven inference →
-visualisation → report with backfilled numbers → independently validated `result.json`.
+A one-command, independently verified workflow for scientific tables and SQLite:
+case/source understanding → field mapping → recorded cleaning → assumption-driven
+inference → figures → task-oriented report → contract coverage → delivery manifest.
 
-## What it solves
+## Architecture
 
-A plausible figure can still contain a wrong number when a header row is consumed, a
-column is silently coerced, an empty group is mislabelled, or a test's assumptions are
-ignored. This Skill makes those failures visible and prevents unsupported completion:
-
-- raw and cleaned snapshots, input/code hashes and software versions are retained;
-- every row deletion or cell conversion has a recorded rule and count;
-- every test carries n, method, assumptions, statistic, raw/adjusted p and effect size;
-- undefined tests are `not_applicable`, never converted to “not significant”;
-- `verify_output.py` recomputes results from the saved artifacts, not pipeline memory.
-
-## Files
-
-| File | Role |
+| File | Responsibility |
 |---|---|
-| `SKILL.md` | Agent workflow, statistical decision rules, validation and failure handling. |
-| `analyze.py` | Deterministic import, cleaning, statistics, figures and reporting pipeline. |
-| `verify_output.py` | Independent strict-JSON, schema, file and numerical recomputation checks. |
-| `EXAMPLE.md` | Minimal illustrative call and output, explicitly not an official case result. |
+| `SKILL.md` | Agent operating rules, statistical decisions and completion criteria. |
+| `case_runner.py` | Source selection, explicit-argument precedence, orchestration and final manifest. |
+| `analyze.py` | Deterministic import, schema inference, cleaning, statistics and figure metadata. |
+| `reporting.py` | Executive summary, result tables and deterministic report rendering. |
+| `verify_output.py` | Independent numerical, contract, evidence, figure and full-report verification. |
+| `EXAMPLE.md` | Clearly labelled synthetic interface example. |
 
-Only UTF-8 text resources are submitted. CSVs, figures and JSON evidence are produced at
-runtime under `/app/output/`.
+Only UTF-8 text resources are submitted. Case answers, CSVs, PNGs and result evidence are
+computed at runtime under `/app/output/`; no official case output is bundled.
 
 ## Dependencies
 
-Python 3, NumPy, pandas, SciPy, Matplotlib and standard-library `sqlite3`. These are in
-the challenge's scientific-python runtime. XLS(X) additionally requires a pandas Excel
-engine such as `python-calamine`; without one, select an official CSV/SQLite snapshot
-explicitly and record that source change rather than silently substituting a file. No network access or author-local file is
-needed. The implementation was tested with Python 3.12.14, NumPy 2.5.3, pandas 3.1.2,
-SciPy 1.18.1 and Matplotlib 3.11.2; version-dependent APIs have documented fallbacks.
+Python 3, NumPy, pandas, SciPy, Matplotlib and standard-library `sqlite3`, available in the
+challenge scientific-python runtime. XLS(X) additionally requires a pandas Excel engine
+such as `python-calamine`. Without an engine, the runner may use only a unique
+structure-matching official sibling CSV/SQLite snapshot and must log that source change.
+No network access or author-local path is required. Tested locally with Python 3.12.14,
+NumPy 2.5.3, pandas 3.1.2, SciPy 1.18.1 and Matplotlib 3.11.2.
 
-## Call
+## Standard call
 
 ```bash
-python /skills/weekly-skill/analyze.py \
-  --case /input/case.json --task /input/task.md \
-  --work /app/work --out /app/output \
-  [--data /input/data.csv] [--no-header --names col1,col2,...] \
-  [--table t | --query "SELECT ..."] \
-  [--group class_col] [--target outcome_col] [--alpha 0.05]
-
-python /skills/weekly-skill/verify_output.py \
-  --out /app/output --case /input/case.json
+python /skills/weekly-skill/case_runner.py
 ```
 
-Key options:
+Defaults:
 
-- `--data PATH`: CSV/TSV/XLS(X)/SQLite file, embedded case data, or an unambiguous data
-  directory. Headerless UCI-style numeric-first files are detected and warned about;
-  confirm names against the case data dictionary rather than relying on generated names.
-- `--table` / `--query`: select a database table/query. Ambiguous multi-table input fails
-  honestly instead of selecting the alphabetically first table.
-- `--group` / `--target`: explicit analysis fields. Missing explicit fields return
-  `blocked`; no silent substitution. Numeric group codes are excluded from continuous
-  correlations and regression features.
-- `--missing keep|listwise`: default `keep` uses per-analysis complete cases. `listwise`
-  deletes whole-table incomplete rows only when explicitly requested.
-- `--drop-duplicates`: remove exact duplicates; default identifies, counts and retains.
-- `--no-plot`: disable figures for a quick diagnostic run; the final case should normally
-  include figures. Independent validation respects the recorded setting.
+- case: `/input/case.json`
+- task: `/input/task.md`
+- work: `/app/work`
+- output: `/app/output`
+
+The command performs analysis **and** independent verification. It returns zero only for a
+complete delivery; failed, blocked and incomplete cases retain structured artifacts and a
+manifest. A contract-shaped partial result is written early to limit timeout losses.
+
+## Explicit overrides
+
+```bash
+python /skills/weekly-skill/case_runner.py \
+  --case /input/case.json --task /input/task.md \
+  --data /input/data.csv --group class_col --target outcome_col \
+  --work /app/work --out /app/output
+```
+
+- `--data PATH`: explicit input takes precedence; an invalid explicit path never falls back
+  to another file. Without it, the runner uses the case source or a uniquely identified
+  task-matching input and records the rationale.
+- `--no-header --names a,b,c`: explicit header handling for text tables. Known UCI-style
+  headerless structures can also be inferred from actual shape plus source/task semantics.
+- `--table NAME` / `--query SQL`: explicit CLI settings override case database settings.
+  A CLI table suppresses a case-level query. Ambiguous multi-table/multi-source inputs fail.
+- `--group` / `--target` / `--numeric`: explicit fields override inference and are never
+  silently substituted. Numeric class codes remain groups, not continuous predictors.
+- `--missing keep|listwise`: default per-analysis complete cases; optional whole-table deletion.
+- `--drop-duplicates`: opt-in deletion; default identifies, counts and retains duplicates.
+- `--no-plot`: diagnostic use only when figures are not required by the contract.
 
 ## Outputs
 
-- `result.json`: `case_id`, separate pipeline/case status, analysis plan, data profile,
-  cleaning rules, descriptive/group/correlation/regression results, factual conclusions,
-  uncertainty, change records, evidence, verification and all original contract fields.
-- `report.md`: generated from the same computed values, with methods, assumptions,
-  corrections, coefficients, figure links and independent-validation outcome.
-- `raw_snapshot.csv`, `cleaned_data.csv`, `outlier_flags.csv` when applicable.
-- `profile.json`, `cleaning_rules.json`, `statistics.json`, `provenance.json`.
-- `validation.json`: independent recomputation outcome; any failure forces `partial`.
-- `analyze.py`, `verify_output.py`: exact executable copies used for the case.
-- `figures/*.png`: per-variable labelled group boxplots with raw points, histograms,
-  target scatterplots with descriptive OLS lines, and observed count bars.
+- `result.json`: exact case id, computed summary and key findings, status fields, analysis
+  plan, data profile, cleaning, statistical results, conclusions, evidence, uncertainty,
+  change records, verification and every original contract field mirrored at root.
+- `report.md`: executive summary, cleaning impact, overall/per-group descriptive tables,
+  method and assumption audits, raw/BH p-values, effect sizes, significant post-hoc pairs,
+  target associations, regression coefficients/intervals, figures and contract coverage.
+- `analysis_plan.json`, `data_dictionary.json`, `source_selection.json`,
+  `contract_coverage.json`: field roles, units when established, source rationale and
+  field-level answer coverage.
+- `raw_snapshot.csv`, `cleaned_data.csv`, `outlier_flags.csv` when applicable,
+  `cleaning_rules.json`, `statistics.json`, `profile.json`, `provenance.json`.
+- `query.sql` for SQLite, `figures/*.png`, and exact executable copies.
+- `validation.json`: independent verification checks and failures.
+- `delivery_manifest.json`: final status, source selection, return codes, and each delivered
+  file's size and SHA-256.
 
-## Statistical rules
+Repeated runs invalidate only pipeline-owned artifacts, preventing stale figures or query
+files from entering a new manifest. Unrelated files in the output directory are preserved.
 
-- **Two groups:** Shapiro–Wilk and median-centred Levene guide Student t, Welch t or
-  Mann–Whitney U; report Cohen's d or rank-biserial effect as appropriate.
-- **Three or more groups:** ordinary ANOVA + Tukey HSD + η² when assumptions hold;
-  otherwise an actual Welch ANOVA with Welch degrees of freedom + Games–Howell (or a
-  documented Welch–Holm fallback). Non-normal data use Kruskal–Wallis + pairwise
-  Mann–Whitney/Holm + ε². Different effect-size definitions are not ranked together.
-- **Multiplicity:** Holm/Tukey/Games–Howell within a variable; Benjamini–Hochberg across
-  omnibus variable tests and within correlation families. Raw and adjusted p-values are
-  retained at full finite precision.
-- **Regression:** complete-case OLS with coefficients, 95% intervals, R²/adjusted R²,
-  residual checks, rank and condition number. Constant features are recorded and dropped;
-  rank-deficient or non-positive residual-df models are not reported as full solutions.
-- **Cleaning:** blank strings become recorded missing values. Tukey-IQR outliers include
-  source row indices and remain in the data, including the zero-IQR case.
+## Statistical contract
+
+- Two groups: Student t, Welch t or Mann–Whitney U according to Shapiro–Wilk and
+  median-centred Levene, with Cohen's d or rank-biserial effect.
+- Three or more groups: ordinary ANOVA/Tukey/η² when justified; actual Welch ANOVA with
+  Welch df and Games–Howell (or documented Welch–Holm fallback); Kruskal–Wallis with
+  pairwise Mann–Whitney/Holm and ε² for non-normal or not-assessable distributions.
+- BH correction across omnibus variables and within correlation families; adjusted pairwise
+  inference within each variable. Conclusions follow adjusted significance.
+- Pairwise-complete Pearson/Spearman associations; complete-case OLS with coefficients,
+  intervals, R²/adjusted R², residual diagnostics, matrix rank and condition number.
+- Undefined tests are `not_applicable`. Machine-zero p-values are explicitly marked
+  `p_underflow` and represented at the floating-point lower bound, never claimed as exact
+  scientific p=0.
+
+## Verification scope
+
+`verify_output.py` independently checks:
+
+1. strict JSON, exact case id, recursively non-empty contract answers and exact root mirrors;
+2. raw snapshot/profile/dataset dimensions, names, duplicate and cleaning counts;
+3. recomputed descriptive/group statistics, correlations and OLS R² from saved CSVs;
+4. analysis plan, data dictionary, source-selection and contract-coverage artifacts;
+5. PNG signatures, SHA-256, byte counts, input rows, and plotted n/group/category counts;
+6. deterministic equality of the entire pre-validation report with the structured result;
+7. pipeline checks and validation-dependent contract values after verification.
+
+Tampering with a mean, regression coefficient, interval, duplicate count, report p-value,
+figure or root/contract mirror remains a failure on repeated verification. After a legitimate
+manual result edit, run `reporting.py --out /app/output` and then the verifier.
 
 ## Boundaries
 
-This Skill handles independent observations in numeric/categorical tables. It does not
-implement causal identification, repeated measures/mixed effects, survival, time-series,
-Bayesian models, image/audio/sequence analysis, or automated causal language. OLS R² is
-in-sample association, not out-of-sample predictive performance. Domain-specific tasks
-require an explicitly justified replacement model while retaining the evidence workflow.
-
-## Self-check
-
-`verify_output.py` must return zero. It checks strict JSON, required fields, exact
-contract/root equality, raw/cleaned row counts, independently recomputed descriptive and
-group statistics, Pearson correlations, OLS R², evidence paths and real figure files.
-An unmapped contract field or any failed check remains `partial`; it must be resolved
-against the case task rather than hidden by generic prose.
+Designed for independent observations in numeric/categorical tables. It does not provide
+causal identification, repeated-measures/mixed models, survival/time-series/Bayesian models,
+image/audio/sequence analysis or automated domain recommendations. OLS R² is in-sample
+association, not out-of-sample performance. Use a justified domain-specific model when the
+design requires one while retaining the source and evidence discipline.

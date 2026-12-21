@@ -1,9 +1,10 @@
 # Minimal call example
 
-> This is an **illustrative synthetic example**, not an official case, whiteboard or
-> prepared case answer. The numerical excerpt below comes from the six displayed rows.
+> **Illustrative synthetic example only.** This is not an official case, whiteboard,
+> prepared answer or formal test output. The displayed statistic is computed from the six
+> synthetic rows below; other fields are abbreviated for readability.
 
-## 1. Input
+## Input
 
 `/input/case.json`:
 
@@ -21,8 +22,8 @@
 `/input/task.md`:
 
 ```text
-Compare the three groups on the numeric variables, handle any missing or duplicate
-records, and produce one figure plus a short factual summary.
+Compare the three groups on the numeric variables, report missing/duplicate handling,
+and produce figures plus a factual summary.
 ```
 
 `/input/demo.csv`:
@@ -37,21 +38,19 @@ C,7.0,8.0
 C,7.5,8.6
 ```
 
-## 2. Call
+## Call
 
 ```bash
-python /skills/weekly-skill/analyze.py \
-  --case /input/case.json --task /input/task.md \
-  --data /input/demo.csv --group group \
-  --work /app/work --out /app/output
-
-python /skills/weekly-skill/verify_output.py \
-  --out /app/output --case /input/case.json
+python /skills/weekly-skill/case_runner.py
 ```
 
-## 3. Illustrative output excerpt
+No group or test flag is required: the runner reads the actual `group` column, writes an
+analysis plan, executes the pipeline and independently verifies the delivery. Explicit
+`--group group` may be added to override inference.
 
-`/app/output/result.json` (other evidence fields omitted only for brevity):
+## Illustrative output excerpt
+
+`/app/output/result.json`:
 
 ```json
 {
@@ -59,14 +58,7 @@ python /skills/weekly-skill/verify_output.py \
   "status": "complete",
   "pipeline_status": "complete",
   "case_status": "complete",
-  "analysis_plan": {"group_column": "group", "target_column": null, "alpha": 0.05},
-  "cleaning": {
-    "rules": [
-      {"rule": "keep_missing", "missing_cells": 0, "rows_with_missing": 0},
-      {"rule": "duplicates", "n_duplicates": 0, "detail": "No exact duplicate rows."}
-    ],
-    "meta": {"n_rows_before": 6, "n_rows_after": 6, "missing_policy": "keep"}
-  },
+  "summary": "Analysed 6 raw rows and 3 columns; 6 rows remained under the declared cleaning policy. 0 of 2 tested outcomes remained significant after cross-variable Benjamini–Hochberg correction.",
   "analysis": {
     "group_comparison": {
       "x": {
@@ -75,20 +67,28 @@ python /skills/weekly-skill/verify_output.py \
         "statistic_name": "H",
         "statistic": 4.571428571428569,
         "p_value": 0.10170139230422694,
-        "significant": false,
         "effect_size": {"epsilon_squared": 0.8571428571428568},
         "posthoc_method": "pairwise_mann_whitney_Holm"
       }
     }
   },
   "output_contract": {
-    "group_test": {"x": "the complete computed group-comparison object shown above"},
-    "cleaning_report": {"rules": "the complete cleaning-rule list shown above"}
+    "group_test": "full computed group-comparison object",
+    "cleaning_report": "full computed cleaning object"
   }
 }
 ```
 
-The real `output_contract` values contain the full objects, not the abbreviated strings
-used above to keep this example readable. `/app/output/validation.json` records the
-independent recomputation checks; a failed check changes the result to `partial`.
-Figures and reports are generated from the same six cleaned rows.
+The two quoted contract values above are abbreviations, not literal pipeline strings. The
+actual output contains complete objects and mirrors them at the result root. It also writes
+`report.md`, `analysis_plan.json`, `data_dictionary.json`, `source_selection.json`,
+`contract_coverage.json`, raw/cleaned CSVs, figures, executable copies, `validation.json`
+and `delivery_manifest.json`.
+
+For a documented manual result correction, re-render and reverify rather than editing the
+report independently:
+
+```bash
+python /skills/weekly-skill/reporting.py --out /app/output
+python /skills/weekly-skill/verify_output.py --out /app/output --case /input/case.json
+```

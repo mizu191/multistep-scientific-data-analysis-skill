@@ -22,8 +22,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-SKILL_VERSION = "3.1.0"
-RESULT_SCHEMA = "scientific-data-analysis-result/v3"
+SKILL_VERSION = "4.0.0"
+RESULT_SCHEMA = "scientific-data-analysis-result/v4"
 
 
 def jsonable(obj):
@@ -44,6 +44,25 @@ def jsonable(obj):
     if obj is None or isinstance(obj, (bool, int, str)):
         return obj
     return str(obj)
+
+
+def clean_owned_outputs(output_dir):
+    """Invalidate only artifacts owned by this pipeline, never unrelated user files."""
+    owned = {"result.json", "report.md", "raw_snapshot.csv", "cleaned_data.csv", "profile.json",
+             "cleaning_rules.json", "statistics.json", "provenance.json", "analysis_plan.json",
+             "data_dictionary.json", "validation.json", "contract_coverage.json", "source_selection.json",
+             "delivery_manifest.json", "outlier_flags.csv", "query.sql", "analyze.py", "verify_output.py",
+             "reporting.py", "case_runner.py"}
+    for name in owned:
+        path = os.path.join(output_dir, name)
+        if os.path.isfile(path):
+            os.remove(path)
+    figures_dir = os.path.join(output_dir, "figures")
+    if os.path.isdir(figures_dir):
+        for name in os.listdir(figures_dir):
+            path = os.path.join(figures_dir, name)
+            if os.path.isfile(path) and name.lower().endswith(".png"):
+                os.remove(path)
 
 
 def write_json(path, payload):
@@ -187,6 +206,7 @@ def read_sqlite(path, table=None, query=None, task_text=""):
         if query:
             frame = pd.read_sql_query(query, connection)
             meta["query"] = query
+            meta["executed_query"] = query
             return frame, meta
         if not tables:
             raise ValueError("SQLite database contains no tables")
@@ -204,6 +224,7 @@ def read_sqlite(path, table=None, query=None, task_text=""):
         quoted = selected.replace('"', '""')
         frame = pd.read_sql_query(f'SELECT * FROM "{quoted}"', connection)
         meta["table"] = selected
+        meta["executed_query"] = f'SELECT * FROM "{quoted}"'
         return frame, meta
     finally:
         connection.close()
@@ -215,8 +236,9 @@ def read_source(source, table=None, query=None, header="infer", names=None, task
     if isinstance(source, dict):
         for path_key in ("path", "data_path", "file", "database"):
             if source.get(path_key) and os.path.exists(str(source[path_key])):
-                return read_source(str(source[path_key]), source.get("table", table),
-                                   source.get("query", query), header, names, task_text)
+                selected_table = table if table is not None else source.get("table")
+                selected_query = query if query is not None else (None if table is not None else source.get("query"))
+                return read_source(str(source[path_key]), selected_table, selected_query, header, names, task_text)
         for key in ("records", "rows", "data", "values", "samples"):
             if isinstance(source.get(key), (list, dict)):
                 return pd.DataFrame(source[key]), {"kind": f"embedded:{key}"}
@@ -277,6 +299,89 @@ def resolve_column(requested, frame):
     matches = [column for column in frame.columns
                if str(column).strip().casefold() == str(requested).strip().casefold()]
     return matches[0] if len(matches) == 1 else None
+
+
+def infer_analysis_schema(frame, provenance, task_text, preserve_explicit=False):
+    """Infer a plan from structure plus source semantics, never from stored answers."""
+    original = [str(column) for column in frame.columns]
+    generic_names = all(re.fullmatch(r"(?:column_\d+|\d+|unnamed:?\s*\d*)", name.strip(), re.I)
+                        for name in original)
+    source_text = (json.dumps(provenance, ensure_ascii=False) + " " + task_text).lower()
+    renames, units = {}, {}
+    family, suggested_group, suggested_target = "generic_tabular", None, None
+    numeric_flags = [pd.api.types.is_numeric_dtype(frame[column]) and not pd.api.types.is_bool_dtype(frame[column])
+                     for column in frame.columns]
+    iris_hint = "iris" in source_text
+    wine_hint = "wine" in source_text
+    concrete_hint = "concrete" in source_text or "compressive strength" in source_text
+    if len(original) == 5 and all(numeric_flags[:4]) and not numeric_flags[4]:
+        counts = frame.iloc[:, 4].dropna().astype(str).unique()
+        known_species = {"setosa", "versicolor", "virginica"}
+        observed_species = {value.lower().removeprefix("iris-").strip() for value in counts}
+        if iris_hint or observed_species == known_species:
+            family = "uci_iris_four_measurements_one_species"
+            canonical = ["sepal_length", "sepal_width", "petal_length", "petal_width", "species"]
+            if generic_names and not preserve_explicit:
+                renames = dict(zip(original, canonical))
+            suggested_group = canonical[-1] if renames else original[-1]
+            units = {name: "cm" for name in canonical[:4]}
+    elif len(original) == 14 and numeric_flags[0] and all(numeric_flags[1:]) and wine_hint:
+        values = pd.to_numeric(frame.iloc[:, 0], errors="coerce").dropna()
+        if 2 <= values.nunique() <= 12 and np.all(values == np.floor(values)):
+            family = "uci_wine_class_plus_thirteen_assays"
+            canonical = ["class", "alcohol", "malic_acid", "ash", "alcalinity_of_ash", "magnesium",
+                         "total_phenols", "flavanoids", "nonflavanoid_phenols", "proanthocyanins",
+                         "color_intensity", "hue", "od280_od315", "proline"]
+            if generic_names and not preserve_explicit:
+                renames = dict(zip(original, canonical))
+            suggested_group = "class" if renames else original[0]
+    elif len(original) == 9 and all(numeric_flags) and concrete_hint:
+        family = "uci_concrete_eight_predictors_one_strength"
+        canonical = ["cement", "slag", "fly_ash", "water", "superplasticizer",
+                     "coarse_aggregate", "fine_aggregate", "age", "strength"]
+        if generic_names and not preserve_explicit:
+            renames = dict(zip(original, canonical))
+        suggested_target = "strength" if renames else original[-1]
+        units = {"cement": "kg/m^3", "slag": "kg/m^3", "fly_ash": "kg/m^3", "water": "kg/m^3",
+                 "superplasticizer": "kg/m^3", "coarse_aggregate": "kg/m^3", "fine_aggregate": "kg/m^3",
+                 "age": "days", "strength": "MPa"}
+    if units:
+        canonical_units = dict(units)
+        units = {renames.get(original[index], original[index]): canonical_units[name]
+                 for index, name in enumerate(canonical) if name in canonical_units}
+    renamed_columns = [renames.get(name, name) for name in original]
+    lowered = {name.casefold(): name for name in renamed_columns}
+    if suggested_group is None:
+        for alias in ("group", "species", "class", "label", "treatment", "condition", "sp", "category"):
+            if alias in lowered:
+                candidate = lowered[alias]
+                source_index = renamed_columns.index(candidate)
+                values = frame.iloc[:, source_index].dropna()
+                if 2 <= values.nunique() <= 12:
+                    suggested_group = candidate
+                    break
+    task_lower = task_text.lower()
+    regression_requested = any(word in task_lower for word in
+                               ("regress", "predict", "model", "association", "correlat", "strength"))
+    if suggested_target is None and regression_requested:
+        for alias in ("target", "outcome", "response", "strength", "y"):
+            if alias in lowered:
+                suggested_target = lowered[alias]
+                break
+    requirements = ["data_import", "field_alignment", "descriptive_statistics", "quality_checks", "visualization"]
+    if suggested_group or any(word in task_lower for word in ("group", "species", "class", "difference", "compare")):
+        requirements.append("group_comparison")
+    if suggested_target or regression_requested:
+        requirements.extend(["association", "regression"])
+    if any(word in task_lower for word in ("missing", "duplicate", "outlier", "clean", "preprocess")):
+        requirements.append("rule_recorded_cleaning")
+    if "sqlite" in source_text or "database" in task_lower or "sql" in task_lower:
+        requirements.append("database_query")
+    info = {"family": family, "renames": renames, "suggested_group": suggested_group,
+            "suggested_target": suggested_target, "units": units,
+            "task_requirements": list(dict.fromkeys(requirements)),
+            "basis": "actual table structure plus source/task semantics; explicit arguments take precedence"}
+    return renames, info
 
 
 def coerce_numeric_columns(frame, requested):
@@ -397,6 +502,24 @@ def clean_data(frame, missing="keep", drop_duplicates=False, outlier_factor=1.5)
             "missing_policy": missing, "duplicates_policy": "drop" if drop_duplicates else "retain",
             "outlier_policy": "flag_and_retain"}
     return work, rules, changes, meta, outlier_rows
+
+
+def mark_p_underflow(obj):
+    """Represent machine-zero p-values by an explicitly flagged float lower bound."""
+    if isinstance(obj, dict):
+        underflow = False
+        for key, value in list(obj.items()):
+            if (key == "p" or key.startswith("p_") or key.endswith("_p") or "_p_" in key) and isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+                obj[key] = sys.float_info.min
+                underflow = True
+            else:
+                mark_p_underflow(value)
+        if underflow:
+            obj["p_underflow"] = True
+    elif isinstance(obj, list):
+        for item in obj:
+            mark_p_underflow(item)
+    return obj
 
 
 def normality(group, alpha):
@@ -794,7 +917,7 @@ def regression_analysis(frame, numeric_columns, target, alpha=0.05):
             "caveat": "Observational association, not causal identification; high condition numbers indicate unstable coefficients."}
 
 
-def make_plots(frame, output_dir, group_column=None, target=None, numeric_columns=None, categorical_columns=None):
+def make_plots(frame, output_dir, group_column=None, target=None, numeric_columns=None, categorical_columns=None, units=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -802,14 +925,21 @@ def make_plots(frame, output_dir, group_column=None, target=None, numeric_column
     figures = []
     numeric_columns = numeric_columns or []
     categorical_columns = categorical_columns or []
+    units = units or {}
+
+    def axis_label(column):
+        unit = units.get(str(column))
+        return f"{column} [{unit}]" if unit else str(column)
 
     def save(fig, filename, kind, rationale, **extra):
         path = os.path.join(output_dir, filename)
         fig.tight_layout()
         fig.savefig(path, dpi=150)
         plt.close(fig)
-        figures.append({"path": os.path.relpath(path, os.path.dirname(output_dir)), "type": kind,
-                        "rationale": rationale, "n_rows_input": int(len(frame)), **extra})
+        relative_path = os.path.relpath(path, os.path.dirname(output_dir)).replace("\\", "/")
+        figures.append({"path": relative_path, "type": kind,
+                        "rationale": rationale, "n_rows_input": int(len(frame)),
+                        "sha256": sha256_file(path), "bytes": int(os.path.getsize(path)), **extra})
 
     if group_column in frame.columns:
         for column in numeric_columns[:8]:
@@ -831,10 +961,12 @@ def make_plots(frame, output_dir, group_column=None, target=None, numeric_column
                 for position, (_, values) in zip(positions, pairs):
                     jitter = rng.uniform(-0.08, 0.08, len(values))
                     axis.scatter(np.full(len(values), position) + jitter, values, s=9, alpha=0.35, color="#333333")
-                axis.set_xlabel(str(group_column)); axis.set_ylabel(str(column))
+                axis.set_xlabel(str(group_column)); axis.set_ylabel(axis_label(column))
                 axis.set_title(f"{column} by {group_column}: distribution and raw observations")
                 save(fig, f"group_{safe_name(column)}.png", "boxplot_with_points",
-                     "Compare continuous distributions across groups without hiding sample size", variable=str(column), group=str(group_column))
+                     "Compare continuous distributions across groups without hiding sample size", variable=str(column), group=str(group_column),
+                     n=int(sum(len(values) for _, values in pairs)), n_per_group={name: int(len(values)) for name, values in pairs},
+                     unit=units.get(str(column)))
             except Exception as exc:  # noqa: BLE001
                 figures.append({"path": None, "type": "boxplot", "variable": str(column), "error": str(exc)})
     for column in numeric_columns[:8]:
@@ -844,8 +976,8 @@ def make_plots(frame, output_dir, group_column=None, target=None, numeric_column
                 continue
             fig, axis = plt.subplots(figsize=(5.5, 3.8))
             axis.hist(values, bins=min(30, max(5, int(np.sqrt(len(values))))), color="#4C72B0", alpha=0.85)
-            axis.set_xlabel(str(column)); axis.set_ylabel("count"); axis.set_title(f"Distribution of {column}")
-            save(fig, f"hist_{safe_name(column)}.png", "histogram", "Inspect shape, spread and possible outliers", variable=str(column))
+            axis.set_xlabel(axis_label(column)); axis.set_ylabel("count"); axis.set_title(f"Distribution of {column}")
+            save(fig, f"hist_{safe_name(column)}.png", "histogram", "Inspect shape, spread and possible outliers", variable=str(column), n=int(len(values)), unit=units.get(str(column)))
         except Exception as exc:  # noqa: BLE001
             figures.append({"path": None, "type": "histogram", "variable": str(column), "error": str(exc)})
     if target in frame.columns:
@@ -861,9 +993,10 @@ def make_plots(frame, output_dir, group_column=None, target=None, numeric_column
                     grid = np.linspace(subset[column].min(), subset[column].max(), 100)
                     axis.plot(grid, intercept + slope * grid, color="#222222", linewidth=1.2, label="OLS line")
                     axis.legend()
-                axis.set_xlabel(str(column)); axis.set_ylabel(str(target)); axis.set_title(f"{target} versus {column}")
+                axis.set_xlabel(axis_label(column)); axis.set_ylabel(axis_label(target)); axis.set_title(f"{target} versus {column}")
                 save(fig, f"scatter_{safe_name(target)}_vs_{safe_name(column)}.png", "scatter_with_ols",
-                     "Inspect functional form and spread; line is descriptive OLS", x=str(column), y=str(target), n=int(len(subset)))
+                     "Inspect functional form and spread; line is descriptive OLS", x=str(column), y=str(target), n=int(len(subset)),
+                      x_unit=units.get(str(column)), y_unit=units.get(str(target)))
             except Exception as exc:  # noqa: BLE001
                 figures.append({"path": None, "type": "scatter", "x": str(column), "y": str(target), "error": str(exc)})
     for column in categorical_columns[:4]:
@@ -873,7 +1006,8 @@ def make_plots(frame, output_dir, group_column=None, target=None, numeric_column
             axis.bar([str(index) for index in counts.index], counts.values, color="#55A868")
             axis.set_xlabel(str(column)); axis.set_ylabel("count"); axis.set_title(f"Observed counts of {column}")
             axis.tick_params(axis="x", rotation=45)
-            save(fig, f"counts_{safe_name(column)}.png", "count_bar", "Show observed category frequencies without inferential error bars", variable=str(column))
+            save(fig, f"counts_{safe_name(column)}.png", "count_bar", "Show observed category frequencies without inferential error bars",
+                 variable=str(column), n=int(counts.sum()), counts={str(key): int(value) for key, value in counts.items()})
         except Exception as exc:  # noqa: BLE001
             figures.append({"path": None, "type": "count_bar", "variable": str(column), "error": str(exc)})
     return figures
@@ -945,51 +1079,125 @@ def contract_items(contract):
 def contract_value(key, specification, result, conclusions):
     exact = {"case_id": "case_id", "caseid": "case_id", "id": "case_id",
              "status": "status", "pipeline_status": "pipeline_status", "case_status": "case_status",
-             "summary": "summary", "title": "title", "dataset": "dataset",
+             "summary": "summary", "title": "title", "dataset": "dataset", "key_findings": "key_findings",
              "data_profile": "data_profile", "profile": "data_profile", "cleaning": "cleaning",
              "data_cleaning": "cleaning", "preprocessing": "cleaning", "analysis": "analysis",
              "statistics": "analysis", "stats": "analysis", "results": "analysis",
              "evidence": "evidence", "sources": "evidence", "uncertainty": "uncertainty",
              "caveats": "uncertainty", "limitations": "uncertainty", "verification": "verification",
              "checks": "verification", "change_records": "change_records", "changes": "change_records",
-             "conclusions": "conclusions", "findings": "conclusions", "conclusion": "conclusions",
-             "analysis_plan": "analysis_plan"}
+             "conclusions": "conclusions", "findings": "key_findings", "conclusion": "conclusions",
+             "analysis_plan": "analysis_plan", "data_dictionary": "analysis_plan.field_mapping"}
     if key in exact:
-        return result.get(exact[key]), "exact", True
+        target = exact[key]
+        if target == "analysis_plan.field_mapping":
+            return result.get("analysis_plan", {}).get("field_mapping"), "field_mapping", True
+        return result.get(target), "exact:" + target, True
     descriptor = (json.dumps(specification, ensure_ascii=False) if not isinstance(specification, str) else specification).lower()
     text = (key + " " + descriptor).lower()
     analysis = result.get("analysis", {})
+    plan = result.get("analysis_plan", {})
+    provenance = result.get("dataset", {}).get("provenance", {})
+    comparison = analysis.get("group_comparison", {})
+    regression = analysis.get("regression", {})
     if any(word in text for word in ("row_count", "n_rows", "number of rows")):
-        return result["data_profile"].get("n_rows"), "row_count", True
+        cleaned_count = any(word in text for word in ("clean", "after", "analysis_rows"))
+        target = "cleaning.meta.n_rows_after" if cleaned_count else "data_profile.n_rows"
+        return (result.get("cleaning", {}).get("meta", {}).get("n_rows_after") if cleaned_count
+                else result["data_profile"].get("n_rows")), target, True
     if any(word in text for word in ("class_counts", "category_counts", "group_counts")):
-        group = result.get("analysis_plan", {}).get("group_column")
-        if group:
-            return result["data_profile"]["columns"].get(group, {}).get("counts", {}), "group_counts", True
-    if any(word in text for word in ("conclusion", "answer", "finding", "interpret", "response")):
-        return "\n".join(f"- {item}" for item in conclusions), "conclusions", True
-    if any(word in text for word in ("clean", "preprocess", "missing", "duplicate", "outlier", "imput")):
-        return result.get("cleaning"), "cleaning", True
-    if any(word in text for word in ("descriptive", "summary_statistics")):
-        return analysis.get("descriptive", {}), "descriptive", True
+        group = plan.get("group_column")
+        counts = result.get("cleaning", {}).get("meta", {}).get("group_counts", {})
+        return counts, "cleaned_group_counts", bool(group and counts)
+    if any(word in text for word in ("r_squared", "r-squared", "r2")):
+        return regression.get("r_squared"), "regression.r_squared", finite_p(regression.get("r_squared"))
+    if "coefficient" in text:
+        coefficients = regression.get("coefficients", [])
+        return coefficients, "regression.coefficients", bool(coefficients)
+    if any(word in text for word in ("model_fit", "regression", "residual", "diagnostic")):
+        return regression or {"status": "not_applicable", "reason": "No regression target was planned"}, "regression", True
+    if "correlation" in text or "association" in text:
+        payload = {"target_correlations": analysis.get("target_correlations", {}),
+                   "matrix": analysis.get("correlations", {})}
+        return payload, "correlations", is_nonempty(payload)
+    if any(word in text for word in ("sql", "query", "database", "table_name")):
+        return {"database": result.get("dataset", {}).get("source"),
+                "table": provenance.get("table"), "executed_query": provenance.get("executed_query"),
+                "query_file": "query.sql" if provenance.get("executed_query") else None,
+                "rows_returned": result.get("data_profile", {}).get("n_rows"),
+                "result_snapshot": "raw_snapshot.csv"}, "database_query", True
+    if any(word in text for word in ("field_mapping", "column_mapping", "data_dictionary", "schema", "units")):
+        return plan.get("field_mapping", []), "field_mapping", True
+    if any(word in text for word in ("assumption", "normality", "levene", "test_choice", "method_selection")):
+        audit = {}
+        for column, item in comparison.items():
+            if not str(column).startswith("_") and isinstance(item, dict):
+                audit[column] = {"selected_method": item.get("method"), "normality_shapiro": item.get("normality_shapiro"),
+                                 "levene": item.get("levene"), "status": item.get("status"), "reason": item.get("reason")}
+        if regression:
+            audit["regression"] = {"residual_normality": regression.get("residual_normality"),
+                                   "rank": regression.get("rank"), "condition_number": regression.get("condition_number")}
+        return audit, "assumption_audit", is_nonempty(audit)
+    if any(word in text for word in ("posthoc", "post_hoc", "post-hoc", "pairwise")):
+        payload = {column: {"method": item.get("posthoc_method"), "comparisons": item.get("posthoc", [])}
+                   for column, item in comparison.items() if not str(column).startswith("_")}
+        return payload, "posthoc", is_nonempty(payload)
+    if any(word in text for word in ("effect_size", "effect size")):
+        return {column: item.get("effect_size") for column, item in comparison.items()
+                if not str(column).startswith("_")}, "effect_sizes", True
+    if any(word in text for word in ("significant_variables", "significant variables", "which variables differ")):
+        findings = result.get("key_findings", {})
+        payload = {"significant": findings.get("bh_significant", []),
+                   "not_significant": findings.get("bh_not_significant", [])}
+        return payload, "bh_group_findings", is_nonempty(payload)
+    if any(word in text for word in ("descriptive", "summary_statistics", "group_statistics", "group means")):
+        by_group = {column: item.get("descriptive", {}) for column, item in comparison.items()
+                    if not str(column).startswith("_") and isinstance(item, dict)}
+        return {"overall": analysis.get("descriptive", {}), "by_group": by_group}, "descriptive_overall_and_by_group", True
     if any(word in text for word in ("group_test", "group_comparison", "group difference", "across groups", "across species", "across class")):
-        return analysis.get("group_comparison", {}), "group_comparison", True
-    if "correlation" in text:
-        return analysis.get("correlations", {}), "correlations", True
-    if "regression" in text:
-        return analysis.get("regression", {}), "regression", True
-    if any(word in text for word in ("statistic", "test_result", "significance", "hypothesis", "effect_size")):
-        return analysis, "analysis", True
+        if any(word in text for word in ("conclusion", "interpret", "answer", "finding")):
+            group_conclusions = [item for item in conclusions if "across" in item or "post-hoc" in item]
+            payload = {"answer": "\n".join(f"- {item}" for item in group_conclusions),
+                       "key_findings": result.get("key_findings", {}), "tests": comparison}
+            return payload, "group_answer_with_tests", is_nonempty(comparison)
+        return comparison, "group_comparison", is_nonempty(comparison)
     if any(word in text for word in ("figure", "chart", "plot", "visual", "graph")):
-        return analysis.get("visualizations", []), "visualizations", True
-    if any(word in text for word in ("uncertain", "caveat", "limitation", "assumption", "warning")):
+        figures = analysis.get("visualizations", [])
+        if any(word in text for word in ("path", "file", "location")):
+            return [item.get("path") for item in figures if item.get("path")], "figure_paths", True
+        return figures, "visualizations", True
+    if any(word in text for word in ("report_path", "report_file", "report location")):
+        return "report.md", "report_path", True
+    if any(word in text for word in ("cleaned_data_path", "cleaned_file", "cleaned data file")):
+        return "cleaned_data.csv", "cleaned_data_path", True
+    if any(word in text for word in ("missing", "imput")):
+        return {"policy": result.get("cleaning", {}).get("meta", {}).get("missing_policy"),
+                "rules": [rule for rule in result.get("cleaning", {}).get("rules", []) if "missing" in rule.get("rule", "")],
+                "uncertainty": result.get("uncertainty", [])}, "missing_value_handling", True
+    if "duplicate" in text:
+        return {"policy": result.get("cleaning", {}).get("meta", {}).get("duplicates_policy"),
+                "rules": [rule for rule in result.get("cleaning", {}).get("rules", []) if "duplicate" in rule.get("rule", "")]}, "duplicate_handling", True
+    if "outlier" in text or "anomal" in text:
+        return {"policy": "flag_and_retain", "flags_file": result.get("evidence", {}).get("outlier_flags"),
+                "rules": [rule for rule in result.get("cleaning", {}).get("rules", []) if rule.get("rule") == "flag_outliers"]}, "outlier_handling", True
+    if any(word in text for word in ("clean", "preprocess", "data_quality")):
+        return result.get("cleaning"), "cleaning", True
+    if any(word in text for word in ("uncertain", "caveat", "limitation", "warning")):
         return result.get("uncertainty"), "uncertainty", True
-    if any(word in text for word in ("verif", "validation", "quality_check")):
-        return result.get("verification"), "verification", True
-    if any(word in text for word in ("evidence", "source", "reproduc", "provenance", "artifact")):
+    if any(word in text for word in ("verif", "validation", "quality_check", "audit")):
+        return {"pipeline_checks": result.get("verification", []),
+                "independent_validation": result.get("independent_validation"),
+                "validation_file": "validation.json"}, "verification", True
+    if any(word in text for word in ("evidence", "source", "reproduc", "provenance", "artifact", "code", "version", "log")):
         return result.get("evidence"), "evidence", True
-    if any(word in text for word in ("report", "writeup", "narrative")):
+    if any(word in text for word in ("statistic", "test_result", "significance", "hypothesis")):
+        return {"key_findings": result.get("key_findings", {}), "analysis": analysis}, "statistical_analysis", True
+    if any(word in text for word in ("conclusion", "answer", "finding", "interpret", "response", "report", "writeup", "narrative")):
         return "\n".join(f"- {item}" for item in conclusions), "narrative_conclusions", True
-    return {"status": "unmapped", "reason": f"No defensible automatic mapping for required contract field {key!r}; agent must map the requested quantity explicitly."}, "unmapped", False
+    if any(word in text for word in ("overview", "data_summary")):
+        return {"dataset": result.get("dataset"), "profile": result.get("data_profile")}, "data_overview", True
+    return {"status": "unmapped", "reason": f"No defensible automatic mapping for required contract field {key!r}; agent must map the requested quantity explicitly.",
+            "available_result_sections": list(analysis)}, "unmapped", False
 
 
 def is_nonempty(value):
@@ -997,8 +1205,13 @@ def is_nonempty(value):
         return False
     if isinstance(value, str):
         return bool(value.strip())
-    if isinstance(value, (dict, list)):
-        return bool(value)
+    if isinstance(value, dict):
+        if value.get("status") in ("unmapped", "not_computed", "not_applicable"):
+            payload = {key: item for key, item in value.items() if key not in ("status", "reason", "available_result_sections")}
+            return bool(payload) and any(is_nonempty(item) for item in payload.values())
+        return bool(value) and any(is_nonempty(item) for item in value.values())
+    if isinstance(value, list):
+        return any(is_nonempty(item) for item in value)
     return True
 
 
@@ -1010,7 +1223,7 @@ def failed_result(case_id, output_contract, args, status, reason, source=None, p
             "dataset": {"source": source, "provenance": provenance or {}, "n_rows_raw": None,
                         "n_cols": None, "column_names": []},
             "data_profile": {}, "analysis_plan": {}, "cleaning": {"rules": [], "meta": {}},
-            "analysis": {}, "conclusions": [], "evidence": {}, "uncertainty": [reason],
+            "analysis": {}, "key_findings": {}, "conclusions": [], "evidence": {}, "uncertainty": [reason],
             "change_records": [], "verification": [{"check": "analysis prerequisites", "status": "fail", "detail": reason}],
             "contract_mapping": [], "output_contract": {}}
     for key, _ in contract_items(output_contract):
@@ -1019,6 +1232,9 @@ def failed_result(case_id, output_contract, args, status, reason, source=None, p
             value = result["case_id"]
         elif lowered in ("status", "pipeline_status", "case_status", "summary", "title"):
             value = result[lowered]
+        elif lowered in ("dataset", "data_profile", "analysis_plan", "cleaning", "analysis", "key_findings", "evidence",
+                         "uncertainty", "change_records", "verification"):
+            value = result[lowered]
         else:
             value = {"status": "not_computed", "reason": reason}
         result["output_contract"][key] = value
@@ -1026,7 +1242,7 @@ def failed_result(case_id, output_contract, args, status, reason, source=None, p
     return result
 
 
-def build_report(result):
+def build_legacy_report(result):
     lines = [f"# {result.get('title', 'Scientific data analysis report')}\n",
              f"- case_id: `{result.get('case_id')}`\n", f"- status: `{result.get('status')}`\n",
              f"- generated: {result.get('generated_at')}\n", "\n## Data and analysis plan\n"]
@@ -1098,6 +1314,15 @@ def build_report(result):
     return "".join(lines)
 
 
+def build_report(result):
+    """Use the separated presentation layer; retain a self-contained fallback."""
+    try:
+        from reporting import build_rich_report
+        return build_rich_report(result)
+    except ImportError:
+        return build_legacy_report(result)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case"); parser.add_argument("--task"); parser.add_argument("--data")
@@ -1114,6 +1339,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     started = utc_now()
     os.makedirs(args.out, exist_ok=True); os.makedirs(args.work, exist_ok=True)
+    clean_owned_outputs(args.out)
     if not 0 < args.alpha < 1:
         raise ValueError("--alpha must be between 0 and 1")
     case, task_text = {}, ""
@@ -1125,6 +1351,9 @@ def main(argv=None):
             task_text = handle.read()
     case_id = args.case_id or case.get("case_id") or case.get("id") or "unknown"
     contract = case.get("output_contract") or case.get("outputContract") or find_key(case, ["output_contract", "outputcontract"]) or {}
+    # A crash or timeout after this point still leaves an honest, contract-shaped result.
+    initial = failed_result(case_id, contract, args, "partial", "Analysis initialized; execution and independent validation are not yet complete.")
+    write_json(os.path.join(args.out, "result.json"), initial)
     source = args.data
     if source is None:
         source = find_key(case, ["data_path", "datafile", "dataset_path", "file_path", "sqlite", "database"])
@@ -1142,6 +1371,16 @@ def main(argv=None):
             if os.path.exists(candidate):
                 source = candidate
                 break
+    elif isinstance(source, dict):
+        source = dict(source)
+        for path_key in ("path", "data_path", "file", "database"):
+            value = source.get(path_key)
+            if isinstance(value, str) and value and not os.path.isabs(value):
+                for base in (os.path.dirname(args.case) if args.case else ".", "/input", args.work):
+                    candidate = os.path.join(base, value)
+                    if os.path.exists(candidate):
+                        source[path_key] = candidate
+                        break
     try:
         frame, provenance = read_source(source, args.table, args.query, header, names, task_text)
     except Exception as exc:  # noqa: BLE001
@@ -1153,6 +1392,9 @@ def main(argv=None):
         result = failed_result(case_id, contract, args, "failed", "No tabular data could be loaded", source, provenance)
         write_json(os.path.join(args.out, "result.json"), result)
         return 0
+    if provenance.get("executed_query"):
+        with open(os.path.join(args.out, "query.sql"), "w", encoding="utf-8") as handle:
+            handle.write(provenance["executed_query"].rstrip() + ";\n")
     raw_frame = frame.copy()
     raw_profile = profile_data(raw_frame)
     raw_snapshot = os.path.join(args.out, "raw_snapshot.csv")
@@ -1167,6 +1409,12 @@ def main(argv=None):
         result["evidence"] = {"raw_snapshot": "raw_snapshot.csv", "input_data_sha256": sha256_file(source) if isinstance(source, str) else None}
         write_json(os.path.join(args.out, "result.json"), result)
         return 0
+    preserve_explicit = any((args.group, args.target, args.numeric, args.categorical))
+    schema_renames, schema_inference = infer_analysis_schema(frame, provenance, task_text, preserve_explicit)
+    if schema_renames:
+        frame = frame.rename(columns=schema_renames)
+        column_changes.extend({"from": old, "to": new, "basis": schema_inference["family"]}
+                              for old, new in schema_renames.items())
     requested_numeric = [resolve_column(name, frame) for name in split_names(args.numeric)]
     if args.numeric and any(column is None for column in requested_numeric):
         missing = [name for name, column in zip(split_names(args.numeric), requested_numeric) if column is None]
@@ -1184,15 +1432,19 @@ def main(argv=None):
         result["data_profile"] = raw_profile
         write_json(os.path.join(args.out, "result.json"), result)
         return 0
-    group_column = resolve_column(args.group, cleaned) if args.group else None
-    target = resolve_column(args.target, cleaned) if args.target else None
-    unresolved = [name for name, resolved in ((args.group, group_column), (args.target, target)) if name and resolved is None]
+    requested_group = args.group or schema_inference.get("suggested_group")
+    requested_target = args.target or schema_inference.get("suggested_target")
+    group_column = resolve_column(requested_group, cleaned) if requested_group else None
+    target = resolve_column(requested_target, cleaned) if requested_target else None
+    unresolved = [name for name, resolved in ((requested_group, group_column), (requested_target, target)) if name and resolved is None]
     if unresolved:
         result = failed_result(case_id, contract, args, "blocked", f"Explicit group/target columns not found: {unresolved}; available={list(cleaned.columns)}", source, provenance)
         result["data_profile"] = raw_profile
         write_json(os.path.join(args.out, "result.json"), result)
         return 0
-    for requested, resolved in ((args.group, group_column), (args.target, target)):
+    cleaning_meta["group_counts"] = ({str(key): int(value) for key, value in cleaned[group_column].value_counts().items()}
+                                     if group_column else {})
+    for requested, resolved in ((requested_group, group_column), (requested_target, target)):
         if requested and requested != resolved:
             changes.append({"step": "field_alignment", "from": requested, "to": resolved})
     categorical = [resolve_column(name, cleaned) for name in split_names(args.categorical)]
@@ -1246,8 +1498,9 @@ def main(argv=None):
     if regression is not None:
         analysis["regression"] = regression
     figures = [] if args.no_plot else make_plots(cleaned, os.path.join(args.out, "figures"), group_column,
-                                                 target, analysis_numeric, categorical)
+                                                 target, analysis_numeric, categorical, units=schema_inference.get("units", {}))
     analysis["visualizations"] = figures
+    mark_p_underflow(analysis)
     cleaned_path = os.path.join(args.out, "cleaned_data.csv")
     cleaned.to_csv(cleaned_path, index=False)
     if outlier_rows:
@@ -1255,10 +1508,38 @@ def main(argv=None):
     write_json(os.path.join(args.out, "profile.json"), raw_profile)
     write_json(os.path.join(args.out, "cleaning_rules.json"), rules)
     write_json(os.path.join(args.out, "statistics.json"), analysis)
+    reverse_schema_names = {new: old for old, new in schema_renames.items()}
+    field_mapping = []
+    for column in cleaned.columns:
+        roles = []
+        if column == group_column:
+            roles.append("group")
+        if column == target:
+            roles.append("target")
+        if column in analysis_numeric and column not in (group_column, target):
+            roles.append("predictor" if target else "analysis_variable")
+        if column in analysis_numeric and column not in (target, group_column) and group_column:
+            roles.append("group_outcome")
+        source_name = reverse_schema_names.get(str(column), str(column))
+        raw_column_profile = raw_profile.get("columns", {}).get(source_name, {})
+        field_mapping.append({"source_column": source_name, "analysis_column": str(column),
+                              "roles": roles or ["categorical_covariate"], "analysis_dtype": str(cleaned[column].dtype),
+                              "unit": schema_inference.get("units", {}).get(str(column)),
+                              "unit_basis": "matched schema dictionary" if str(column) in schema_inference.get("units", {}) else None,
+                              "raw_n_missing": raw_column_profile.get("n_missing"),
+                              "analysis_n_missing": int(cleaned[column].isna().sum())})
     analysis_plan = {"group_column": group_column, "target_column": target,
                      "numeric_columns": analysis_numeric, "categorical_columns": categorical,
                      "alpha": args.alpha, "missing_policy": missing_policy,
-                     "figures_enabled": not args.no_plot, "independence_assumption": "Observations are assumed independent by design; the table alone cannot verify repeated-measure or clustered dependence."}
+                     "figures_enabled": not args.no_plot,
+                     "independence_assumption": "Observations are assumed independent by design; the table alone cannot verify repeated-measure or clustered dependence.",
+                     "schema_inference": schema_inference,
+                     "task_requirements": schema_inference.get("task_requirements", []),
+                     "field_mapping": field_mapping}
+    write_json(os.path.join(args.out, "analysis_plan.json"), analysis_plan)
+    write_json(os.path.join(args.out, "data_dictionary.json"),
+               {"case_id": str(case_id), "schema_family": schema_inference.get("family"),
+                "fields": field_mapping, "unknown_units": "Units are null unless established by the matched schema or supplied input dictionary."})
     uncertainty = []
     if provenance.get("warning"):
         uncertainty.append(provenance["warning"])
@@ -1295,10 +1576,17 @@ def main(argv=None):
     verifier_source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_output.py")
     if os.path.isfile(verifier_source):
         shutil.copyfile(verifier_source, verifier_copy)
+    presentation_copy = os.path.join(args.out, "reporting.py")
+    presentation_source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reporting.py")
+    if os.path.isfile(presentation_source):
+        shutil.copyfile(presentation_source, presentation_copy)
     evidence = {"raw_snapshot": "raw_snapshot.csv", "cleaned_data": "cleaned_data.csv",
                 "profile": "profile.json", "cleaning_rules": "cleaning_rules.json",
                 "statistics": "statistics.json", "report": "report.md", "provenance": "provenance.json",
+                "analysis_plan": "analysis_plan.json", "data_dictionary": "data_dictionary.json",
+                "query": "query.sql" if provenance.get("executed_query") else None,
                 "code": "analyze.py", "verifier_code": "verify_output.py" if os.path.isfile(verifier_copy) else None,
+                "presentation_code": "reporting.py" if os.path.isfile(presentation_copy) else None,
                 "outlier_flags": "outlier_flags.csv" if outlier_rows else None,
                 "code_sha256": sha256_file(__file__),
                 "input_data_sha256": input_hash,
@@ -1309,7 +1597,7 @@ def main(argv=None):
         substantive = [item for key, item in group_result.items() if not str(key).startswith("_")]
         group_ok = bool(substantive) and all(isinstance(item, dict) and item.get("status") in ("ok", "not_applicable") for item in substantive)
     regression_ok = regression is None or (isinstance(regression, dict) and regression.get("status") in ("ok", "partial", "not_applicable"))
-    if args.target:
+    if requested_target:
         regression_ok = isinstance(regression, dict) and regression.get("status") == "ok"
     verification = [
         {"check": "data loaded with rows and columns", "status": "pass" if len(raw_frame) and len(raw_frame.columns) else "fail"},
@@ -1335,9 +1623,14 @@ def main(argv=None):
               "conclusions": conclusions, "evidence": evidence, "uncertainty": uncertainty,
               "change_records": changes, "verification": verification, "contract_mapping": [],
               "output_contract": {}}
-    result["summary"] = (f"Analysed {len(raw_frame)} raw rows and {len(raw_frame.columns)} columns; "
-                         f"{len(cleaned)} rows remained after optional cleaning. "
-                         f"Generated {len(conclusions)} traceable conclusions and {len(successful_figures)} figures.")
+    try:
+        from reporting import executive_summary, key_findings
+        result["key_findings"] = key_findings(result)
+        result["summary"] = executive_summary(result)
+    except ImportError:
+        result["summary"] = (f"Analysed {len(raw_frame)} raw rows and {len(raw_frame.columns)} columns; "
+                             f"{len(cleaned)} rows remained after optional cleaning. "
+                             f"Generated {len(conclusions)} traceable conclusions and {len(successful_figures)} figures.")
     mapped_count = 0
     for key, specification in contract_items(contract):
         value, target_name, mapped = contract_value(key.lower(), specification, result, conclusions)
