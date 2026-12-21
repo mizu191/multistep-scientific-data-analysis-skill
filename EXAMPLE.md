@@ -82,8 +82,8 @@ analysis plan, executes the pipeline and independently verifies the delivery. Ex
 The two quoted contract values above are abbreviations, not literal pipeline strings. The
 actual output contains complete objects and mirrors them at the result root. It also writes
 `report.md`, `analysis_plan.json`, `data_dictionary.json`, `source_selection.json`,
-`contract_coverage.json`, raw/cleaned CSVs, figures, executable copies, `validation.json`
-and `delivery_manifest.json`.
+`contract_coverage.json`, raw/cleaned CSVs, figures, executable copies, `validation.json`,
+`delivery_manifest.json` and, after the agent reviews the run, `case_review.md`.
 
 For a documented manual result correction, re-render and reverify rather than editing the
 report independently:

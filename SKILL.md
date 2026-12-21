@@ -61,6 +61,35 @@ python /skills/weekly-skill/reporting.py --out /app/output
 python /skills/weekly-skill/verify_output.py --out /app/output --case /input/case.json
 ```
 
+`result.json` is front-loaded: `summary`, `key_findings`, `conclusions`, `uncertainty`
+and the contract answers come first, bulky evidence last. Inspect it with
+`python -c "import json;d=json.load(open('/app/output/result.json'));print(d['summary']);print(json.dumps(d['key_findings'],indent=1))"`
+or read `report.md`; do not dump the whole file into the conversation.
+
+## Agent-authored case review (required)
+
+Scripts produce numbers; the scientist also needs the reasoning behind the choices. After
+the runner finishes and you have checked the four review points above, write
+`/app/output/case_review.md` **in your own words, using the actual values of this case**:
+
+1. **Task and scope** — what the task asked, which outcomes/groups/target were analysed
+   and why; any request that could not be answered.
+2. **Source and fields** — which file/table/query was used and why, how raw fields map to
+   analysis fields, roles and units; note any structural ambiguity resolved.
+3. **Cleaning decisions** — raw rows, missing values, exact duplicates and flagged outliers
+   with their counts; the policy applied (default: retain, per-analysis complete cases) and
+   how it changes row counts relative to the raw data.
+4. **Statistical choices** — for each key outcome, the assumption evidence (Shapiro–Wilk,
+   Levene) that led to the test, the multiplicity adjustment used, and which conclusions
+   survive it.
+5. **Answers to the contract** — one short paragraph per `output_contract` field pointing to
+   where the value is stored.
+6. **Limitations and open questions** — independence assumptions, in-sample nature of R²,
+   small groups, underflowed p-values, and anything needing human confirmation.
+
+Keep it under roughly 60 lines; cite numbers exactly as stored. This file is part of the
+deliverable and is listed in the final response.
+
 ## Cleaning contract
 
 - **Missing values:** default `keep`; each outcome/group, correlation pair and regression
@@ -137,7 +166,8 @@ Every original contract field must also occur at the result root and exactly mir
 `output_contract` value. Supporting artifacts include `report.md`, raw/cleaned CSVs,
 `statistics.json`, `analysis_plan.json`, `data_dictionary.json`, `source_selection.json`,
 `contract_coverage.json`, `provenance.json`, `query.sql` when applicable, outlier flags,
-PNG figures, executable copies, `validation.json` and `delivery_manifest.json`.
+PNG figures, executable copies, `validation.json`, `delivery_manifest.json` and the
+agent-authored `case_review.md`.
 
 ## Completion and failure handling
 
@@ -160,6 +190,27 @@ uncertainty and change records. A completed pipeline with validation drift becom
 the verifier does not relabel an original failure as a generic partial success. Even on an
 argument error, the runner attempts to leave a final result, validation record and manifest.
 
+## Failure modes
+
+| Symptom | Action |
+|---|---|
+| No obvious data path in `case.json` | Inspect `source_selection.json`; list `/input/`; rerun with `--data`. Embedded `records`/`rows`/`csv` are read directly. |
+| Runner reports an ambiguous source or table | Pass `--data`, `--table` or `--query` explicitly after reading the task; never accept an arbitrary first match. |
+| Headerless or misaligned columns | Confirm names against the case data dictionary; pass `--no-header --names ...` or let the structural+semantic inference apply and verify `data_dictionary.json`. |
+| Excel engine missing | Use the unique structure-matching official CSV/SQLite snapshot; the substitution is logged. Otherwise stop as `blocked`. |
+| Explicit group/target column missing | Confirm the exact field name; rerun. The runner returns `blocked` rather than substituting. |
+| Contract field `unmapped` or empty | Read the field specification, compute the requested quantity from `statistics.json`, fill it at root and under `output_contract`, record the edit, then rerun `reporting.py` and `verify_output.py`. |
+| Validation reports report/figure/data drift | Do not hand-edit `report.md`. Fix `result.json` legitimately or rerun the runner; unresolved drift must remain `partial`. |
+| A figure fails | Keep the failed figure record; the case stays `partial` and the failure is listed in `uncertainty`. |
+| Non-finite or underflowed p-values | Reported as `p_underflow` with the floating-point lower bound; state this in the review rather than writing p=0. |
+| Budget running low | Save the current `result.json` (`partial` with limits), write `case_review.md` with what is known, and stop. |
+
+## Final response
+
+End with a concise message containing: `case_id`, final `status`, the 2–5 key numerical
+findings with test, statistic, adjusted p and effect size, cleaning decisions with counts,
+the limitations, and the list of output files including `case_review.md`. Never invent
+benchmark scores, whiteboards, software state, scientific data or precomputed case answers.
+
 Stay within the case budget (~64 model requests, ~900 seconds, ≤16384 tokens per response).
-One orchestrated run plus focused inspection is normally sufficient. Never invent benchmark
-scores, whiteboards, software state, scientific data or precomputed case answers.
+One orchestrated run, focused inspection and the case review normally suffice.

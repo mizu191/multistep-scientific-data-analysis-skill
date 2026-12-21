@@ -68,9 +68,13 @@ python /skills/weekly-skill/case_runner.py \
 
 ## Outputs
 
-- `result.json`: exact case id, computed summary and key findings, status fields, analysis
+- `result.json`: front-loaded so summary, key findings, conclusions, limitations and contract
+  answers precede bulky evidence; exact case id, computed summary, status fields, analysis
   plan, data profile, cleaning, statistical results, conclusions, evidence, uncertainty,
   change records, verification and every original contract field mirrored at root.
+- `case_review.md`: written by the agent after reviewing the run, explaining source choice,
+  field mapping, cleaning decisions with counts, assumption-based test choices, contract
+  answers and limitations for the specific case.
 - `report.md`: executive summary, cleaning impact, overall/per-group descriptive tables,
   method and assumption audits, raw/BH p-values, effect sizes, significant post-hoc pairs,
   target associations, regression coefficients/intervals, figures and contract coverage.
